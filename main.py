@@ -37,7 +37,7 @@ import asyncio
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from contextvars import ContextVar
 from datetime import datetime, timedelta
 from datetime import time as dt_time
@@ -579,6 +579,7 @@ async def refresh_whitelist() -> None:
     store.update_whitelist(tuples)
     store.prune_whitelist(cfg.cs2_featured_sticky_days)
     # 登记白名单赛事的结束时间窗口，便于赛事收官后自动触发收官卡检查
+    # （Major 的 Stage 1/2/3 等前置赛段统一归并至终局/主赛事，不作为独立赛事触发收官卡）
     featured_ids = hltv.featured_event_ids(etree)
     event_details = {e.id: e for e in hltv.parse_events(etree)}
     now_ts = time.time()
@@ -593,19 +594,27 @@ async def refresh_whitelist() -> None:
             chk = end_unix / 1000.0
         else:
             chk = now_ts + 3600.0
-        store.note_watched_event(
-            eid, slug=slug, name=ename, end_unix=end_unix, next_check_at=chk
+        _note_watched_event_for_finale(
+            eid,
+            slug=slug,
+            name=ename,
+            end_unix=end_unix,
+            next_check_at=chk,
+            event_details=event_details,
+            now_ts=now_ts,
         )
     for eid, info in store.whitelist_view().items():
         if eid not in excl and eid not in featured_ids:
             det = event_details.get(eid)
             if det is None or (det.end_unix and det.end_unix <= now_ts * 1000):
-                store.note_watched_event(
+                _note_watched_event_for_finale(
                     eid,
                     slug=info.get("slug", ""),
                     name=info.get("name", ""),
                     end_unix=det.end_unix if det else 0,
                     next_check_at=now_ts,
+                    event_details=event_details,
+                    now_ts=now_ts,
                 )
     _stat["last_featured"] = _now()
     logger.info(f"[cs2] 白名单刷新完成,共 {len(store.whitelist_event_ids())} 个赛事")
@@ -785,8 +794,8 @@ async def scan_live() -> bool:
         )
         if top or subbed:
             if lm.event_id:
-                store.note_watched_event(
-                    lm.event_id, name=lm.event_name, next_check_at=now + 1800
+                _note_watched_event_for_finale(
+                    lm.event_id, name=lm.event_name, next_check_at=now + 1800, now_ts=now
                 )
             if lm.match_id not in _followed:
                 tag = "" if top else " (个人订阅)"
@@ -797,8 +806,8 @@ async def scan_live() -> bool:
     if watch_teams:
         for um in hltv.parse_upcoming_matches(mtree):
             if um.event_id and (_match_team_keys(um.team1, um.team2) & watch_teams):
-                store.note_watched_event(
-                    um.event_id, name=um.event_name, next_check_at=now + 3600
+                _note_watched_event_for_finale(
+                    um.event_id, name=um.event_name, next_check_at=now + 3600, now_ts=now
                 )
     _prune_stuck_follows(now)
     followed_count = len(_followed)
@@ -842,7 +851,9 @@ async def scan_backstop(now: float) -> bool:
     for rm in _finished_schedule_rows(rhtml, start_ms):
         eid = rm.event_id or _wl_id_for_result(rm)
         if eid:
-            store.note_watched_event(eid, name=rm.event_name, next_check_at=now + 120)
+            _note_watched_event_for_finale(
+                eid, name=rm.event_name, next_check_at=now + 120, now_ts=now
+            )
         mid = rm.match_id
         if mid in _followed or store.is_done(mid):
             continue
@@ -1034,9 +1045,26 @@ async def follow_match(lm: hltv.LiveMatch, now: float) -> None:
             eu = int(st.get("end_unix") or 0) if st else 0
             stage_l = (match.stage or "").lower()
             is_final = "final" in stage_l and "semi" not in stage_l and "quarter" not in stage_l
-            if is_final or eu == 0 or now * 1000 >= eu:
-                store.note_watched_event(
-                    match.event_id, name=match.event_name, next_check_at=now + 120
+            major_info = hltv.parse_major_stage_info(match.event_name or "")
+            major_stage_check = False
+            if major_info and getattr(cfg, "cs2_major_stage_recap_enabled", True):
+                if major_info["is_preliminary"]:
+                    major_stage_check = (
+                        match.best_of >= 3
+                        or eu == 0
+                        or now * 1000 >= eu - 24 * 3600 * 1000
+                    )
+                elif match.best_of >= 3 and not store.has_any_major_stage_recap_pushed(
+                    match.event_id, "stage3"
+                ):
+                    # Stage 3 & Playoffs 合页赛事在 Stage 3 决胜 BO3 结束时即触发赛段晋级表检查
+                    major_stage_check = True
+            if is_final or eu == 0 or now * 1000 >= eu or major_stage_check:
+                _note_watched_event_for_finale(
+                    match.event_id,
+                    name=match.event_name,
+                    next_check_at=now + 120,
+                    now_ts=now,
                 )
         _drop_follow(
             lm.match_id,
@@ -1208,6 +1236,93 @@ async def _push_start(
 _FINALE_INFLIGHT: set[str] = set()
 
 
+def _find_major_final_event(
+    base_key: str,
+    *,
+    exclude_eid: str = "",
+    event_details: dict[str, hltv.EventDetail] | None = None,
+) -> tuple[str, str, str, int] | None:
+    """按 Major 统一归并键在当前赛事表/白名单中查找对应的终局（主赛事）条目。"""
+    if not base_key:
+        return None
+    candidates: list[tuple[tuple[int, int, int], str, str, str, int]] = []
+    seen: set[str] = set()
+
+    def _consider(eid: str, slug: str, name: str, end_unix: int) -> None:
+        if not eid or eid == exclude_eid or eid in seen:
+            return
+        info = hltv.parse_major_stage_info(name, slug)
+        if not info or info["base_key"] != base_key or info["is_preliminary"]:
+            return
+        seen.add(eid)
+        score = (1, int(info["stage_order"]), int(end_unix or 0))
+        candidates.append((score, eid, slug, info["base_name"] or name, int(end_unix or 0)))
+
+    if event_details:
+        for det in event_details.values():
+            _consider(det.id, det.slug, det.name, det.end_unix)
+    for weid, winfo in store.whitelist_view().items():
+        det = event_details.get(weid) if event_details else None
+        _consider(
+            weid,
+            str(winfo.get("slug") or ""),
+            str(winfo.get("name") or ""),
+            det.end_unix if det else 0,
+        )
+    if not candidates:
+        return None
+    _, feid, fslug, fname, fend = max(candidates, key=lambda x: x[0])
+    return feid, fslug, fname, fend
+
+
+def _note_watched_event_for_finale(
+    event_id: str,
+    *,
+    slug: str = "",
+    name: str = "",
+    end_unix: int = 0,
+    next_check_at: float | None = None,
+    event_details: dict[str, hltv.EventDetail] | None = None,
+    now_ts: float | None = None,
+) -> None:
+    """登记待收官赛事；若属于 Major 前置赛段（Stage 1/2/3 等），则归并至总赛事。"""
+    eid = str(event_id or "").strip()
+    if not eid:
+        return
+    wl_info = store.whitelist_view().get(eid) or {}
+    eff_slug = str(slug or wl_info.get("slug") or "").strip()
+    eff_name = str(name or wl_info.get("name") or "").strip()
+    major_info = hltv.parse_major_stage_info(eff_name, eff_slug)
+    if major_info and major_info["is_preliminary"]:
+        ts = time.time() if now_ts is None else float(now_ts)
+        target = _find_major_final_event(
+            major_info["base_key"],
+            exclude_eid=eid,
+            event_details=event_details,
+        )
+        if target is not None:
+            feid, fslug, fname, fend = target
+            fchk = (fend / 1000.0) if fend > 0 else (ts + 3600.0)
+            store.note_watched_event(
+                feid, slug=fslug, name=fname, end_unix=fend, next_check_at=fchk
+            )
+            if not getattr(cfg, "cs2_major_stage_recap_enabled", True):
+                # 关闭赛段晋级表时，直接静默封存前置赛段，仅由终局主赛事发总冠军卡
+                old = store.get_finale_state(eid)
+                if old is not None and old.get("finalized_at") is None:
+                    store.update_finale_state(
+                        eid, slug=eff_slug, name=eff_name, finalized_at=ts
+                    )
+                return
+    store.note_watched_event(
+        eid,
+        slug=eff_slug,
+        name=eff_name,
+        end_unix=end_unix,
+        next_check_at=next_check_at,
+    )
+
+
 def resolve_event_finale_recipients(
     event_id: str,
     team_keys: set[str],
@@ -1215,6 +1330,7 @@ def resolve_event_finale_recipients(
     *,
     mention_team_keys: set[str] | None = None,
     mention_player_ids: set[str] | None = None,
+    related_event_ids: Iterable[str] | None = None,
 ) -> dict[int, set[int]]:
     """计算收官卡的 {收件群 -> 要 @ 的 QQ 集}。
 
@@ -1235,7 +1351,7 @@ def resolve_event_finale_recipients(
         if (m_tkeys or m_pids)
         else {}
     )
-    top = _top_tier(event_id)
+    top = _top_tier(event_id) or any(_top_tier(rid) for rid in (related_event_ids or ()))
     out: dict[int, set[int]] = {}
     for g in firehose:
         conf = store.get_group_subscription(g)
@@ -1298,8 +1414,132 @@ async def _download_finale_assets(
     return mvp_bytes, tote_avatars
 
 
+async def _download_stage_recap_assets(
+    recap: dict[str, Any], event_url: str
+) -> None:
+    """补齐 Major 赛段晋级赛况表需要的赛事/战队 logo，失败静默降级为首字母占位。"""
+    logo_urls: list[str] = []
+    ev_logo = (recap.get("event") or {}).get("logo_url")
+    if ev_logo and not store.has_logo(ev_logo):
+        logo_urls.append(ev_logo)
+    for tm in (recap.get("advanced_teams") or []) + (recap.get("eliminated_teams") or []):
+        lu = tm.get("logo_url")
+        if lu and not store.has_logo(lu) and lu not in logo_urls:
+            logo_urls.append(lu)
+    if logo_urls:
+        try:
+            await fetcher.get_logos(event_url, logo_urls, priority="scan")
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[cs2] Major 赛段表 logo 下载异常(忽略降级): {e}")
+
+
+def _build_stage_recap_caption(recap: dict[str, Any]) -> str:
+    ev = recap.get("event") or {}
+    ev_name = str(ev.get("name") or recap.get("event_id") or "CS2 Major")
+    ev_url = str(ev.get("url") or recap.get("event_url") or "")
+    stage_label = str(recap.get("stage_label") or "Stage")
+    adv_parts = [
+        f"{b['record']} " + "、".join(t["team_name"] for t in b.get("teams") or [])
+        for b in (recap.get("advanced_buckets") or [])
+        if b.get("teams")
+    ]
+    elim_parts = [
+        f"{b['record']} " + "、".join(t["team_name"] for t in b.get("teams") or [])
+        for b in (recap.get("eliminated_buckets") or [])
+        if b.get("teams")
+    ]
+    lines = [f"📊 {ev_name} · {stage_label} 晋级赛况表"]
+    if adv_parts:
+        lines.append(f"✅ 晋级：{' | '.join(adv_parts)}")
+    if elim_parts:
+        lines.append(f"❌ 出局：{' | '.join(elim_parts)}")
+    if ev_url:
+        lines.append(ev_url)
+    return "\n".join(lines)
+
+
+async def _dispatch_major_stage_recap(
+    eid: str,
+    recap: dict[str, Any],
+    *,
+    ts: float,
+    related_event_ids: Iterable[str] | None = None,
+) -> bool:
+    """渲染并入队 Major 赛段晋级赛况表；渲染失败返回 False 以便重试，其余情况返回 True。"""
+    stage_key = str(recap.get("stage_key") or "").strip()
+    if not stage_key:
+        return True
+    team_keys = {
+        str(t.get("team_key") or "")
+        for t in (recap.get("teams") or [])
+        if t.get("team_key")
+    }
+    player_ids = set(recap.get("player_ids") or [])
+    adv_tkeys = {
+        str(t.get("team_key") or "")
+        for t in (recap.get("advanced_teams") or [])
+        if t.get("team_key")
+    }
+    recipients = resolve_event_finale_recipients(
+        eid,
+        team_keys,
+        player_ids,
+        mention_team_keys=adv_tkeys,
+        related_event_ids=related_event_ids,
+    )
+    unpushed = store.filter_unpushed_stage_recap_groups(eid, stage_key, recipients.keys())
+    if not recipients or not unpushed:
+        return True
+
+    ev_url = str((recap.get("event") or {}).get("url") or recap.get("event_url") or "")
+    await _download_stage_recap_assets(recap, ev_url)
+    when = f"{_now()} 北京时间"
+    try:
+        png = await card.render_major_stage_recap_card(
+            recap, when, vrs=vrs_ranks_for_card()
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.exception(
+            f"[cs2] Major 赛段晋级表渲染失败 {(recap.get('event') or {}).get('name') or eid} "
+            f"{recap.get('stage_label')}: {e}"
+        )
+        return False
+
+    caption = _build_stage_recap_caption(recap)
+    unpushed = store.filter_unpushed_stage_recap_groups(eid, stage_key, recipients.keys())
+    if unpushed:
+        batch_id = f"event:{eid}"
+        map_key = f"stage:{stage_key}"
+        mentions_map = {g: recipients[g] for g in unpushed if recipients.get(g)}
+        store.prepare_deliveries(batch_id, map_key, unpushed, mentions=mentions_map)
+        store.set_delivery_payload(batch_id, map_key, png, caption=caption)
+        for g in unpushed:
+            mute_end = store.group_mute_end_ts(g, now_ts=ts)
+            if mute_end is not None:
+                store.defer_delivery(
+                    batch_id,
+                    map_key,
+                    g,
+                    mute_end,
+                    "群处于夜间免打扰时段，结束后投递",
+                )
+        store.record_major_stage_recap_pushed(eid, stage_key, unpushed)
+        logger.info(
+            f"[cs2] Major 赛段晋级表已进入投递队列: "
+            f"{(recap.get('event') or {}).get('name') or eid} {recap.get('stage_label')} "
+            f"→ 群 {sorted(unpushed)}"
+        )
+    return True
+
+
 async def process_event_finale(row: dict[str, Any], now: float | None = None) -> bool:
-    """检查单场待观测赛事是否已在 HLTV 结束，按 2x30m 宽限或降级生成收官卡并入队。"""
+    """检查单场待观测赛事是否已在 HLTV 结束：
+
+    - CS Major Stage 1/2/3 瑞士轮赛段结束时推送「赛段晋级赛况表」（绝不发总冠军卡）；
+    - Stage 3 & Playoffs 合页赛事在 Stage 3 结束时先推送 Stage 3 晋级表，保留监控直至
+      Playoffs 结束再推送整届 Major 冠军收官卡；
+    - 常规独立赛事与 Major 终局按 2x30m 宽限或降级生成收官卡并入队。
+    """
     ts = time.time() if now is None else float(now)
     eid = str(row.get("event_id") or "").strip()
     if not eid or eid in _FINALE_INFLIGHT:
@@ -1327,13 +1567,119 @@ async def process_event_finale(row: dict[str, Any], now: float | None = None) ->
         )
         ev_name = (parsed.get("event") or {}).get("name") or str(row.get("name") or "")
         ev_url = (parsed.get("event") or {}).get("url") or url
+        stage_group = parsed.get("stage_group") or {}
+        stage_recap_enabled = bool(getattr(cfg, "cs2_major_stage_recap_enabled", True))
+        stage_recap = (
+            event_finale.parse_major_stage_recap(event_html, event_id=eid, event_url=ev_url)
+            if stage_recap_enabled
+            else None
+        )
+        sibling_ids_early = [
+            str(st.get("event_id") or "").strip()
+            for st in (stage_group.get("sibling_stages") or [])
+            if st.get("event_id")
+        ]
+
+        # 非终局前置赛段（如 Major Stage 1/2/3、Play-In、预选赛）绝不作为独立赛事发放冠军卡；
+        # 若属于 Major 瑞士轮赛段且开启赛段晋级表，则在赛段完结后推送晋级赛况表，并将主赛事归并入库。
+        if parsed.get("is_preliminary_stage"):
+            final_eid = str(stage_group.get("final_event_id") or "").strip()
+            if final_eid and final_eid != eid:
+                final_end = int(stage_group.get("final_end_unix") or 0)
+                final_chk = (final_end / 1000.0) if final_end > 0 else (ts + 3600.0)
+                store.note_watched_event(
+                    final_eid,
+                    slug=str(stage_group.get("final_event_slug") or ""),
+                    name=str(stage_group.get("base_name") or ""),
+                    end_unix=final_end,
+                    next_check_at=final_chk,
+                )
+
+            if stage_recap is not None:
+                if stage_recap.get("stage_completed"):
+                    ok = await _dispatch_major_stage_recap(
+                        eid,
+                        stage_recap,
+                        ts=ts,
+                        related_event_ids=sibling_ids_early,
+                    )
+                    if not ok:
+                        store.update_finale_state(eid, slug=slug, name=ev_name, next_check_at=ts + 10 * 60)
+                        return False
+                    store.update_finale_state(eid, slug=slug, name=ev_name, finalized_at=ts)
+                    return True
+
+                if parsed.get("ended"):
+                    max_retries = int(getattr(cfg, "cs2_event_finale_grace_retries", 2))
+                    if retry_count < max_retries:
+                        first_ended = row.get("first_ended_at") or ts
+                        store.update_finale_state(
+                            eid,
+                            slug=slug,
+                            name=ev_name,
+                            first_ended_at=first_ended,
+                            retry_count=retry_count + 1,
+                            next_check_at=ts + 15 * 60,
+                        )
+                        logger.info(
+                            f"[cs2] Major 赛段 {ev_name or eid} 已结束但晋级名单尚有 "
+                            f"{stage_recap.get('pending_slots', 0)} 个待定槽位，15 分钟后重试"
+                        )
+                        return True
+                    store.update_finale_state(eid, slug=slug, name=ev_name, finalized_at=ts)
+                    logger.info(
+                        f"[cs2] Major 前置赛段 {ev_name or eid} 未能凑齐完整 16 队晋级名单，封存跳过"
+                    )
+                    return True
+
+                if end_unix and ts * 1000 > end_unix + 7 * 86_400_000:
+                    store.update_finale_state(eid, slug=slug, name=ev_name, finalized_at=ts)
+                else:
+                    if stage_recap.get("round5_active"):
+                        delay = 20 * 60
+                    elif not end_unix or ts * 1000 >= end_unix:
+                        delay = 30 * 60
+                    else:
+                        delay = 4 * 3600
+                    store.update_finale_state(eid, slug=slug, name=ev_name, next_check_at=ts + delay)
+                return True
+
+            store.update_finale_state(eid, slug=slug, name=ev_name, finalized_at=ts)
+            logger.info(
+                f"[cs2] 跳过非终局赛段收官卡: {ev_name or eid} "
+                f"(reason={parsed.get('skip_reason') or 'preliminary'})"
+                + (f"，已归并至主赛事 {final_eid}" if final_eid and final_eid != eid else "")
+            )
+            return True
+
+        # Stage 3 & Playoffs 合页主赛事（如 PGL Major Singapore 2026）：
+        # Stage 3 瑞士轮打完即推送 Stage 3 晋级赛况表，但不封存主赛事，继续等待 Playoffs 结束发冠军卡
+        if stage_recap is not None and stage_recap.get("stage_completed"):
+            ok = await _dispatch_major_stage_recap(
+                eid,
+                stage_recap,
+                ts=ts,
+                related_event_ids=sibling_ids_early,
+            )
+            if not ok and not parsed.get("ended"):
+                store.update_finale_state(eid, slug=slug, name=ev_name, next_check_at=ts + 10 * 60)
+                return False
 
         if not parsed.get("ended"):
             if end_unix and ts * 1000 > end_unix + 7 * 86_400_000:
                 store.update_finale_state(eid, name=ev_name, finalized_at=ts)
             else:
-                delay = 30 * 60 if (not end_unix or ts * 1000 >= end_unix) else 4 * 3600
+                if stage_recap is not None and stage_recap.get("round5_active"):
+                    delay = 20 * 60
+                elif not end_unix or ts * 1000 >= end_unix:
+                    delay = 30 * 60
+                else:
+                    delay = 4 * 3600
                 store.update_finale_state(eid, name=ev_name, next_check_at=ts + delay)
+            return True
+
+        if not getattr(cfg, "cs2_event_finale_enabled", True):
+            store.update_finale_state(eid, slug=slug, name=ev_name, finalized_at=ts)
             return True
 
         if event_finale.needs_stats_fetch(parsed):
@@ -1348,6 +1694,27 @@ async def process_event_finale(row: dict[str, Any], now: float | None = None) ->
                 parsed = event_finale.parse_event_finale(
                     event_html, stats_html=stats_html, event_id=eid, event_url=ev_url
                 )
+                stage_group = parsed.get("stage_group") or stage_group
+
+        # Major 终局收官时，从本地缓存合并前序赛段（Stage 1/2/3）的参赛战队与选手，
+        # 确保仅订阅了早期赛段淘汰队的 home 模式群也能收到整届 Major 收官卡
+        sibling_ids: list[str] = []
+        if stage_group.get("is_major") and stage_group.get("sibling_stages"):
+            cached_stage_htmls: list[str] = []
+            for st_info in stage_group["sibling_stages"]:
+                st_id = str(st_info.get("event_id") or "").strip()
+                if not st_id:
+                    continue
+                sibling_ids.append(st_id)
+                st_url = str(st_info.get("url") or "")
+                st_html = (
+                    (store.cache_get(st_url, 86400 * 30) if st_url else None)
+                    or store.cache_get(f"{hltv.BASE}/events/{st_id}/x", 86400 * 30)
+                )
+                if st_html:
+                    cached_stage_htmls.append(st_html)
+            if cached_stage_htmls:
+                event_finale.merge_stage_participants(parsed, cached_stage_htmls)
 
         team_keys = {
             t["team_key"] for t in (parsed.get("teams") or []) if t.get("team_key")
@@ -1365,6 +1732,7 @@ async def process_event_finale(row: dict[str, Any], now: float | None = None) ->
             player_ids,
             mention_team_keys=mention_tkeys,
             mention_player_ids=mention_pids,
+            related_event_ids=sibling_ids,
         )
         unpushed = store.filter_unpushed_finale_groups(eid, recipients.keys())
         if not recipients or not unpushed:
@@ -1437,8 +1805,11 @@ async def process_event_finale(row: dict[str, Any], now: float | None = None) ->
 
 
 async def check_due_event_finale(now: float) -> bool:
-    """每次轮询至多检查 1 场已到期的待收官赛事，避免抢占直播轮询额度。"""
-    if not getattr(cfg, "cs2_event_finale_enabled", True):
+    """每次轮询至多检查 1 场已到期的待收官/待汇总赛段赛事，避免抢占直播轮询额度。"""
+    if not (
+        getattr(cfg, "cs2_event_finale_enabled", True)
+        or getattr(cfg, "cs2_major_stage_recap_enabled", True)
+    ):
         return False
     due = store.list_due_finale_events(now=now, limit=5)
     for row in due:
@@ -1835,8 +2206,11 @@ async def _poll_once() -> float:
         _stat["last_poll"] = _now()
         return 0.0
 
-    # 赛事收官检测置于直播与补报之后：不挤占实时赛果，空闲周期检查 1 场到期赛事
-    if getattr(cfg, "cs2_event_finale_enabled", True) and await check_due_event_finale(now):
+    # 赛事收官 / Major 赛段晋级表检测置于直播与补报之后：不挤占实时赛果，空闲周期检查 1 场到期赛事
+    if (
+        getattr(cfg, "cs2_event_finale_enabled", True)
+        or getattr(cfg, "cs2_major_stage_recap_enabled", True)
+    ) and await check_due_event_finale(now):
         _stat["last_poll"] = _now()
         return 0.0
 
@@ -3245,6 +3619,7 @@ async def _handle_events() -> None:
         for e in hltv.parse_events(html)
         if e.start_unix and e.start_unix <= window and (e.end_unix or e.start_unix) >= now
     ]
+    evs = hltv.merge_major_events(evs)
     evs.sort(key=lambda e: e.start_unix)
     if not evs:
         await cs2.finish("未来 3 个月暂无顶级赛事")
@@ -3803,9 +4178,34 @@ async def _handle_bracket(arg: str | None) -> None:
                 )
             await cs2.finish("当前没有正在进行的顶级赛事 🌙\n想看未来赛程可用 /cs2 赛事。")
         if len(matches) > 1:
-            # 都在进行中,子串仍撞多个 → 让用户写具体些
-            names = "、".join(v.get("name", "") for _, v in matches[:6])
-            await cs2.finish(f"「{arg}」匹配到多个赛事:{names}。请写得更具体。")
+            # 若命中的多个条目属于同一届 Major 的不同赛段（如 Stage 2 与主赛 Stage 3 & Playoffs），
+            # 视为同一总赛事，自动选中当前最活跃赛段，不再报错让用户重输
+            major_keys = {
+                hltv.major_base_key(v.get("name", ""), v.get("slug", ""))
+                for _, v in matches
+            }
+            if len(major_keys) == 1 and next(iter(major_keys)) is not None:
+                active = await _active_whitelist_events()
+                active_rank = {aeid: idx for idx, aeid in enumerate(active)}
+                matches.sort(
+                    key=lambda item: (
+                        0 if item[0] in active_rank else 1,
+                        active_rank.get(item[0], 999),
+                        0 if item[0] in ongoing else 1,
+                        -(
+                            (
+                                hltv.parse_major_stage_info(
+                                    item[1].get("name", ""), item[1].get("slug", "")
+                                )
+                                or {}
+                            ).get("stage_order", 4)
+                        ),
+                    )
+                )
+            else:
+                # 都在进行中,子串仍撞多个 → 让用户写具体些
+                names = "、".join(v.get("name", "") for _, v in matches[:6])
+                await cs2.finish(f"「{arg}」匹配到多个赛事:{names}。请写得更具体。")
         eid, v = matches[0]
         slug, name = v.get("slug", ""), v.get("name", "")
     else:

@@ -540,6 +540,12 @@
     "default": true,
     "hint": "赛事在 HLTV 标为结束后自动推送冠军、Top 8 名次、MVP 与最佳阵容收官卡"
   },
+  "cs2_major_stage_recap_enabled": {
+    "description": "开启 CS Major 赛段晋级赛况表推送",
+    "type": "bool",
+    "default": true,
+    "hint": "Major Stage 1/2/3 瑞士轮赛段结束后自动推送 3-0/3-1/3-2 晋级与出局战况表（Playoffs 由总冠军收官卡取代）"
+  },
   "cs2_event_finale_grace_retries": {
     "description": "赛事结束缺 MVP/最佳阵容时的短宽限重抓次数",
     "type": "int",

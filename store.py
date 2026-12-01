@@ -1135,6 +1135,50 @@ def record_event_finale_pushed(event_id: str, group_ids: Iterable[int]) -> None:
         )
 
 
+def _stage_recap_push_key(event_id: str, stage_key: str) -> str:
+    eid = str(event_id or "").strip()
+    sk = str(stage_key or "").strip().lower()
+    if not eid or not sk:
+        return ""
+    return f"{eid}:stage:{sk}"
+
+
+def has_major_stage_recap_pushed(event_id: str, stage_key: str, group_id: int) -> bool:
+    """检查指定 Major 赛段晋级赛况表是否已向指定群推送过（永久去重）。"""
+    key = _stage_recap_push_key(event_id, stage_key)
+    return has_event_finale_pushed(key, group_id) if key else False
+
+
+def has_any_major_stage_recap_pushed(event_id: str, stage_key: str) -> bool:
+    """检查指定 Major 赛段晋级赛况表是否已向任意群推送过。"""
+    key = _stage_recap_push_key(event_id, stage_key)
+    if not key:
+        return False
+    with _transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM event_finale_pushes WHERE event_id = ? LIMIT 1",
+            (key,),
+        ).fetchone()
+    return bool(row)
+
+
+def filter_unpushed_stage_recap_groups(
+    event_id: str, stage_key: str, group_ids: Iterable[int]
+) -> list[int]:
+    """从候选群中过滤掉已推过该 Major 赛段晋级赛况表的群，保持稳定顺序。"""
+    key = _stage_recap_push_key(event_id, stage_key)
+    return filter_unpushed_finale_groups(key, group_ids) if key else []
+
+
+def record_major_stage_recap_pushed(
+    event_id: str, stage_key: str, group_ids: Iterable[int]
+) -> None:
+    """永久记录指定 Major 赛段晋级赛况表已向对应群入队推送。"""
+    key = _stage_recap_push_key(event_id, stage_key)
+    if key:
+        record_event_finale_pushed(key, group_ids)
+
+
 def note_watched_event(
     event_id: str,
     *,

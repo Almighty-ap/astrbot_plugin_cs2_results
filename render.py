@@ -4276,3 +4276,225 @@ async def render_event_finale_card(
         )
     )
 
+
+# ———————————————————— Major 赛段晋级赛况表 ————————————————————
+def _stage_recap_team_card(
+    team: dict[str, Any], *, advanced: bool, highlight: bool = False
+) -> str:
+    tname = str(team.get("team_name") or "TBD")
+    logo = team.get("logo_url")
+    badge = _badge(logo, tname, 30, DARK2, CARD)
+    if not advanced:
+        badge = f'<span style="display:inline-flex;flex:none;opacity:0.78;">{badge}</span>'
+    stars = _stars(majors.team_titles(tname), size=10) if advanced else ""
+    vrs_html = _vrs_tag(tname, size=11, dim=not advanced)
+    if highlight and advanced:
+        bg = f"linear-gradient(135deg,rgba(94,112,82,0.10) 0%,{INNER} 100%)"
+        bd = GOOD_BD
+    elif highlight and not advanced:
+        bg = f"linear-gradient(135deg,rgba(187,90,64,0.06) 0%,{INNER} 100%)"
+        bd = BAD_BD
+    else:
+        bg = INNER
+        bd = BORDER
+    name_col = INK if advanced else SUB
+    name_wt = "700" if advanced else "600"
+    meta_html = ""
+    if vrs_html or stars:
+        meta_html = (
+            '<div style="display:flex;align-items:center;gap:2px;margin-top:2px;line-height:1;">'
+            f"{vrs_html}{stars}</div>"
+        )
+    return (
+        f'<div style="display:flex;align-items:center;gap:10px;'
+        f'background:{bg};border:1px solid {bd};border-radius:12px;padding:10px 12px;min-width:0;">'
+        f" {badge}"
+        f' <div style="display:flex;flex-direction:column;justify-content:center;min-width:0;flex:1;">'
+        f'  <div style="font-size:14.5px;font-weight:{name_wt};color:{name_col};line-height:1.2;'
+        f'       white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{_esc(tname)}</div>'
+        f"  {meta_html}"
+        f" </div>"
+        f"</div>"
+    )
+
+
+def _stage_recap_bucket_row(
+    bucket: dict[str, Any], *, advanced: bool
+) -> str:
+    rec = str(bucket.get("record") or "")
+    teams = list(bucket.get("teams") or [])
+    if not teams:
+        return ""
+    is_extreme = rec in ("3-0", "0-3")
+
+    if advanced:
+        if rec == "3-0":
+            pill_style = f"background:{GOOD};color:{CARD};border:1px solid {GOOD};"
+        elif rec == "3-1":
+            pill_style = f"background:{GOOD_BG};color:{GOOD};border:1px solid {GOOD_BD};"
+        else:
+            pill_style = f"background:{INNER};color:{GOOD};border:1px solid {GOOD_BD};"
+    else:
+        if rec == "0-3":
+            pill_style = f"background:{BAD};color:{CARD};border:1px solid {BAD};"
+        elif rec == "1-3":
+            pill_style = f"background:{BAD_BG};color:{BAD};border:1px solid {BAD_BD};"
+        else:
+            pill_style = f"background:{INNER};color:{BAD};border:1px solid {BAD_BD};"
+
+    cols = 2 if len(teams) <= 2 else 3
+    cards = "".join(
+        _stage_recap_team_card(tm, advanced=advanced, highlight=is_extreme)
+        for tm in teams
+    )
+    return (
+        f'<div style="display:flex;align-items:stretch;gap:10px;">'
+        f' <div style="flex:0 0 68px;border-radius:12px;{pill_style}'
+        f'      display:flex;align-items:center;justify-content:center;'
+        f'      padding:8px 4px;text-align:center;">'
+        f'  <span style="font-size:19px;font-weight:800;line-height:1;'
+        f'        font-variant-numeric:tabular-nums;letter-spacing:-0.4px;">{_esc(rec)}</span>'
+        f" </div>"
+        f' <div style="flex:1;min-width:0;display:grid;'
+        f'      grid-template-columns:repeat({cols},minmax(0,1fr));gap:9px;">'
+        f"  {cards}"
+        f" </div>"
+        f"</div>"
+    )
+
+
+def build_major_stage_recap_html(
+    recap: dict[str, Any],
+    when_text: str,
+    *,
+    vrs: Optional[dict[str, int]] = None,
+) -> str:
+    """构造 CS Major 瑞士轮赛段（Stage 1/2/3）晋级赛况表纯 HTML。"""
+    ev = recap.get("event") or {}
+    ev_name = str(ev.get("name") or recap.get("event_id") or "CS2 Major")
+    ev_url = str(ev.get("url") or recap.get("event_url") or "https://www.hltv.org/events")
+    stage_label = str(recap.get("stage_label") or "Stage")
+    next_stage_label = str(recap.get("next_stage_label") or "晋级下一赛段")
+
+    meta_parts = [p for p in (f"{stage_label} 赛段汇总", ev.get("date_text"), ev.get("location")) if p]
+    meta_line = " · ".join(str(p) for p in meta_parts)
+    ev_badge = _badge(ev.get("logo_url"), ev_name, 56, ACCENT, CARD)
+
+    adv_buckets = list(recap.get("advanced_buckets") or [])
+    elim_buckets = list(recap.get("eliminated_buckets") or [])
+    adv_count = sum(len(b.get("teams") or []) for b in adv_buckets)
+    elim_count = sum(len(b.get("teams") or []) for b in elim_buckets)
+    adv_dist = " · ".join(
+        f"{b['record']} ({len(b.get('teams') or [])})" for b in adv_buckets if b.get("teams")
+    )
+    elim_dist = " · ".join(
+        f"{b['record']} ({len(b.get('teams') or [])})" for b in elim_buckets if b.get("teams")
+    )
+
+    with _vrs_scope(vrs):
+        adv_rows = "".join(
+            _stage_recap_bucket_row(b, advanced=True) for b in adv_buckets
+        )
+        elim_rows = "".join(
+            _stage_recap_bucket_row(b, advanced=False) for b in elim_buckets
+        )
+
+    summary_html = f"""
+  <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:22px;">
+   <div style="background:{GOOD_BG};border:1px solid {GOOD_BD};border-radius:16px;padding:15px 18px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+     <span style="font-size:12px;font-weight:800;color:{GOOD};letter-spacing:0.6px;text-transform:uppercase;">
+      Advanced · 晋级区
+     </span>
+     <span style="background:{CARD};border:1px solid {GOOD_BD};color:{GOOD};font-size:12px;font-weight:700;
+           padding:2px 9px;border-radius:999px;font-variant-numeric:tabular-nums;">{adv_count} 支战队</span>
+    </div>
+    <div style="font-size:19px;font-weight:800;color:{INK};margin-top:6px;">{_esc(next_stage_label)}</div>
+    <div style="font-size:12.5px;color:{SUB};font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums;">
+     {_esc(adv_dist or '3-0 / 3-1 / 3-2')}
+    </div>
+   </div>
+   <div style="background:{BAD_BG};border:1px solid {BAD_BD};border-radius:16px;padding:15px 18px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+     <span style="font-size:12px;font-weight:800;color:{BAD};letter-spacing:0.6px;text-transform:uppercase;">
+      Eliminated · 淘汰区
+     </span>
+     <span style="background:{CARD};border:1px solid {BAD_BD};color:{BAD};font-size:12px;font-weight:700;
+           padding:2px 9px;border-radius:999px;font-variant-numeric:tabular-nums;">{elim_count} 支战队</span>
+    </div>
+    <div style="font-size:19px;font-weight:800;color:{INK};margin-top:6px;">止步 {_esc(stage_label)}</div>
+    <div style="font-size:12.5px;color:{SUB};font-weight:600;margin-top:4px;font-variant-numeric:tabular-nums;">
+     {_esc(elim_dist or '2-3 / 1-3 / 0-3')}
+    </div>
+   </div>
+  </div>"""
+
+    adv_section = f"""
+  <div style="margin-top:22px;">
+   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+    <div style="display:flex;align-items:center;gap:8px;">
+     <span style="width:8px;height:8px;border-radius:999px;background:{GOOD};display:inline-block;"></span>
+     <span style="font-size:16px;font-weight:800;color:{INK};">晋级名单</span>
+     <span style="font-size:12px;color:{MUTE};font-weight:600;letter-spacing:0.3px;">Advanced</span>
+    </div>
+    <span style="background:{GOOD_BG};border:1px solid {GOOD_BD};color:{GOOD};font-size:12px;
+          font-weight:700;padding:3px 10px;border-radius:999px;">{_esc(next_stage_label)}</span>
+   </div>
+   <div style="background:{PANEL};border:1px solid {BORDER};border-radius:18px;padding:12px;
+        display:flex;flex-direction:column;gap:10px;">
+    {adv_rows}
+   </div>
+  </div>"""
+
+    elim_section = f"""
+  <div style="margin-top:20px;">
+   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+    <div style="display:flex;align-items:center;gap:8px;">
+     <span style="width:8px;height:8px;border-radius:999px;background:{BAD};display:inline-block;"></span>
+     <span style="font-size:16px;font-weight:800;color:{INK};">出局名单</span>
+     <span style="font-size:12px;color:{MUTE};font-weight:600;letter-spacing:0.3px;">Eliminated</span>
+    </div>
+    <span style="background:{BAD_BG};border:1px solid {BAD_BD};color:{BAD};font-size:12px;
+          font-weight:700;padding:3px 10px;border-radius:999px;">止步 {_esc(stage_label)}</span>
+   </div>
+   <div style="background:{PANEL};border:1px solid {BORDER};border-radius:18px;padding:12px;
+        display:flex;flex-direction:column;gap:10px;">
+    {elim_rows}
+   </div>
+  </div>"""
+
+    body = f"""
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:18px;">
+   <div style="display:flex;align-items:center;gap:16px;min-width:0;">
+    {ev_badge}
+    <div style="min-width:0;">
+     <div style="font-size:26px;font-weight:800;color:{INK};letter-spacing:-0.4px;line-height:1.15;
+          white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{_esc(ev_name)}</div>
+     <div style="font-size:14.5px;color:{SUB};margin-top:5px;white-space:nowrap;
+          overflow:hidden;text-overflow:ellipsis;">{_esc(meta_line)}</div>
+    </div>
+   </div>
+   <div style="background:{ACCENT_BG};border:1px solid rgba(196,112,78,0.22);color:{ACCENT_D};
+        font-size:13.5px;font-weight:700;padding:7px 15px;border-radius:999px;white-space:nowrap;flex:none;">
+    {_esc(stage_label)} · 晋级赛况
+   </div>
+  </div>
+  {summary_html}
+  {adv_section}
+  {elim_section}
+  <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;margin-top:24px;
+       padding-top:16px;border-top:1px solid {BORDER};font-size:13.5px;color:{FAINT};">
+   <span style="white-space:nowrap;">{_esc(when_text)} · CS2 Major 瑞士轮赛段汇总</span>
+   <span style="color:{ACCENT};font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{_esc(ev_url)}</span>
+  </div>"""
+    return _shell(body, "38px 40px 32px")
+
+
+async def render_major_stage_recap_card(
+    recap: dict[str, Any],
+    when_text: str,
+    *,
+    vrs: Optional[dict[str, int]] = None,
+) -> bytes:
+    return await _render_png(build_major_stage_recap_html(recap, when_text, vrs=vrs))
+

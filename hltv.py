@@ -393,6 +393,168 @@ def parse_events(events_html: Html) -> list[EventDetail]:
     return out
 
 
+# ————————————————————————— Major 多赛段识别与合并 —————————————————————————
+_MAJOR_NAME_RE = re.compile(r"(?:\bmajor\b|firemajor)", re.I)
+_MAJOR_QUALIFIER_RE = re.compile(
+    r"\b(?:rmr|regional\s+major\s+ranking|open\s+qualifier|closed\s+qualifier|qualifier|qualifiers)\b",
+    re.I,
+)
+_MAJOR_STAGE_SUFFIXES: tuple[tuple[re.Pattern[str], int, bool, str], ...] = (
+    (
+        re.compile(r"(?:[\s\-–—:]+)?stage\s*3\s*(?:&|and)\s*playoffs?$", re.I),
+        4,
+        False,
+        "Stage 3 & Playoffs",
+    ),
+    (re.compile(r"(?:[\s\-–—:]+)?stage\s*(?:4|iv)$", re.I), 4, False, "Stage 4"),
+    (re.compile(r"(?:[\s\-–—:]+)?playoffs?(?:\s+stage)?$", re.I), 4, False, "Playoffs"),
+    (re.compile(r"(?:[\s\-–—:]+)?champions(?:\s+stage)?$", re.I), 4, False, "Champions Stage"),
+    (re.compile(r"(?:[\s\-–—:]+)?main(?:\s+stage|\s+event)?$", re.I), 4, False, "Main Event"),
+    (re.compile(r"(?:[\s\-–—:]+)?stage\s*(?:3|iii)$", re.I), 3, True, "Stage 3"),
+    (re.compile(r"(?:[\s\-–—:]+)?stage\s*(?:2|ii)$", re.I), 2, True, "Stage 2"),
+    (re.compile(r"(?:[\s\-–—:]+)?elimination(?:\s+stage)?$", re.I), 2, True, "Elimination Stage"),
+    (re.compile(r"(?:[\s\-–—:]+)?legends(?:\s+stage)?$", re.I), 2, True, "Legends Stage"),
+    (re.compile(r"(?:[\s\-–—:]+)?stage\s*(?:1|i)$", re.I), 1, True, "Stage 1"),
+    (re.compile(r"(?:[\s\-–—:]+)?opening(?:\s+stage)?$", re.I), 1, True, "Opening Stage"),
+    (re.compile(r"(?:[\s\-–—:]+)?challengers(?:\s+stage)?$", re.I), 1, True, "Challengers Stage"),
+)
+_MAJOR_SLUG_SUFFIX_RE = re.compile(
+    r"-(?:stage-3-(?:and-)?playoffs?|stage-[1-4]|stage-(?:i|ii|iii|iv)|"
+    r"opening(?:-stage)?|elimination(?:-stage)?|challengers(?:-stage)?|"
+    r"legends(?:-stage)?|champions(?:-stage)?|playoffs?(?:-stage)?|main(?:-stage|-event)?)$",
+    re.I,
+)
+
+
+def parse_major_stage_info(name: str, slug: str = "") -> Optional[dict]:
+    """识别 CS Major 及其赛段归属（Stage 1/2/3/4、Opening/Elimination/Playoffs 等）。
+
+    非 Major 或 Major RMR/预选赛返回 None；属于 Major 时返回统一基础名、归一化键、
+    赛段顺序（1~4）以及 ``is_preliminary``（非终局前置赛段为 True）。
+    """
+    raw_name = _norm(name)
+    raw_slug = (slug or "").strip().lower()
+    probe = raw_name or raw_slug.replace("-", " ")
+    if not probe:
+        return None
+    if not (_MAJOR_NAME_RE.search(probe) or _MAJOR_NAME_RE.search(raw_slug.replace("-", " "))):
+        return None
+    if _MAJOR_QUALIFIER_RE.search(probe) or _MAJOR_QUALIFIER_RE.search(raw_slug.replace("-", " ")):
+        return None
+
+    base_name = raw_name
+    stage_order = 4
+    is_preliminary = False
+    stage_label = ""
+
+    target = raw_name or raw_slug.replace("-", " ")
+    for pat, order, prelim, label in _MAJOR_STAGE_SUFFIXES:
+        m = pat.search(target)
+        if m:
+            stripped = target[: m.start()].strip(" -–—:")
+            if stripped:
+                base_name = stripped
+                stage_order = order
+                is_preliminary = prelim
+                stage_label = label
+            break
+
+    base_slug = _MAJOR_SLUG_SUFFIX_RE.sub("", raw_slug) if raw_slug else ""
+    base_key = re.sub(r"\s+", " ", (base_name or base_slug.replace("-", " "))).strip().lower()
+    if not base_key:
+        return None
+    return {
+        "base_name": base_name or raw_name or base_slug,
+        "base_key": base_key,
+        "base_slug": base_slug,
+        "stage_label": stage_label,
+        "stage_order": stage_order,
+        "is_preliminary": is_preliminary,
+    }
+
+
+def major_base_key(name: str, slug: str = "") -> Optional[str]:
+    """返回 Major 赛事的统一归并键；非 Major 返回 None。"""
+    info = parse_major_stage_info(name, slug)
+    return info["base_key"] if info else None
+
+
+def merge_major_events(events: list[EventDetail]) -> list[EventDetail]:
+    """将同一届 Major 的多个赛段卡片合并为单个总赛事（起止时间取全赛段跨度）。"""
+    groups: dict[str, list[tuple[EventDetail, dict]]] = {}
+    order_slots: list[tuple[str, object]] = []
+    for ev in events:
+        info = parse_major_stage_info(ev.name, ev.slug)
+        if info is None:
+            order_slots.append(("single", ev))
+            continue
+        key = info["base_key"]
+        if key not in groups:
+            groups[key] = []
+            order_slots.append(("major", key))
+        groups[key].append((ev, info))
+
+    merged: list[EventDetail] = []
+    for kind, payload in order_slots:
+        if kind == "single":
+            merged.append(payload)  # type: ignore[arg-type]
+            continue
+        items = groups[payload]  # type: ignore[index]
+        if len(items) == 1:
+            ev, info = items[0]
+            if info["stage_label"] and info["base_name"] != ev.name:
+                merged.append(
+                    EventDetail(
+                        ev.id,
+                        info["base_name"],
+                        ev.start_unix,
+                        ev.end_unix,
+                        ev.date_text,
+                        ev.teams,
+                        ev.prize,
+                        ev.location,
+                        ev.slug,
+                        ev.logo,
+                    )
+                )
+            else:
+                merged.append(ev)
+            continue
+
+        # 优先取终局/主赛事页作为合并后的代表条目（id/slug/奖金/logo）
+        primary_ev, primary_info = max(
+            items,
+            key=lambda pair: (
+                0 if pair[1]["is_preliminary"] else 1,
+                pair[1]["stage_order"],
+                pair[0].end_unix or pair[0].start_unix,
+            ),
+        )
+        starts = [e.start_unix for e, _ in items if e.start_unix]
+        ends = [e.end_unix or e.start_unix for e, _ in items if (e.end_unix or e.start_unix)]
+        start_unix = min(starts) if starts else primary_ev.start_unix
+        end_unix = max(ends) if ends else primary_ev.end_unix
+        location = primary_ev.location or next((e.location for e, _ in items if e.location), "")
+        prize = primary_ev.prize or next((e.prize for e, _ in items if e.prize), "")
+        teams = primary_ev.teams or next((e.teams for e, _ in items if e.teams), "")
+        logo = primary_ev.logo or next((e.logo for e, _ in items if e.logo), None)
+        merged.append(
+            EventDetail(
+                primary_ev.id,
+                primary_info["base_name"],
+                start_unix,
+                end_unix,
+                primary_ev.date_text,
+                teams,
+                prize,
+                location,
+                primary_ev.slug,
+                logo,
+            )
+        )
+    return merged
+
+
 def parse_live_matches(matches_html: Html) -> list[LiveMatch]:
     """/matches 上**正在直播**的比赛。
 
