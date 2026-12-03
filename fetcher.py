@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import html as html_lib
+import inspect
 import json
 import os
 import random
@@ -410,10 +411,12 @@ class _FairPriorityGate:
 
 class Fetcher:
     _LOGO_FETCH_CONCURRENCY = 3
+    _CLEANUP_TIMEOUT = 5.0
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
         self._pw = None
+        self._camoufox_cm = None
         self._browser = None
         self._context = None
         self._xvfb_proc: subprocess.Popen[bytes] | None = None
@@ -1167,10 +1170,7 @@ class Fetcher:
                         return ConditionalTextResult()
                 return ConditionalTextResult()
             finally:
-                if page is not None:
-                    await self._close_page(page)
-                await self._recycle_browser_if_needed()
-                self._touch_browser_activity()
+                await self._finish_browser_operation((page,), recycle=True)
 
     async def fetch_impersonated_bytes(
         self,
@@ -1256,9 +1256,11 @@ class Fetcher:
 
             browser = None
             pw = None
+            camoufox_cm = None
 
             # 1. 首选 Camoufox (C++ 级反检测 Firefox 内核)
             if backend == "camoufox":
+                cm = None
                 try:
                     from camoufox.async_api import AsyncCamoufox
 
@@ -1310,13 +1312,20 @@ class Fetcher:
                         camoufox_opts["env"] = launch_env
                     cm = AsyncCamoufox(**camoufox_opts)
                     browser = await cm.start()
+                    camoufox_cm = cm
                     logger.info(
                         f"[cs2] Camoufox 反检测内核已启动"
                         f"(os={getattr(self.cfg, 'cs2_camoufox_os', 'windows')}, headless={not headful})"
                     )
                 except ImportError:
                     logger.warning("[cs2] camoufox 未安装,回退 Playwright Chromium")
+                except asyncio.CancelledError:
+                    if cm is not None:
+                        await self._close_camoufox_cm(cm)
+                    raise
                 except Exception as exc:
+                    if cm is not None and await self._close_camoufox_cm(cm):
+                        raise asyncio.CancelledError
                     logger.warning(
                         f"[cs2] Camoufox 启动失败({exc}),回退 Playwright Chromium"
                     )
@@ -1334,12 +1343,11 @@ class Fetcher:
                         ignore_default_args=["--enable-automation"],
                         env=launch_env,
                     )
-                except asyncio.CancelledError:
-                    await pw.stop()
-                    raise
-                except Exception as exc:
-                    await pw.stop()
-                    if (
+                except BaseException as exc:
+                    await self._close_browser_and_driver(
+                        browser=None, pw=pw, camoufox_cm=None
+                    )
+                    if isinstance(exc, Exception) and (
                         "Executable doesn't exist" in str(exc)
                         or "playwright install" in str(exc)
                     ):
@@ -1351,18 +1359,14 @@ class Fetcher:
 
             try:
                 context = await self._build_context(browser)
-            except asyncio.CancelledError:
-                await browser.close()
-                if pw:
-                    await pw.stop()
-                raise
-            except Exception:
-                await browser.close()
-                if pw:
-                    await pw.stop()
+            except BaseException:
+                await self._close_browser_and_driver(
+                    browser=browser, pw=pw, camoufox_cm=camoufox_cm
+                )
                 raise
 
             self._pw = pw
+            self._camoufox_cm = camoufox_cm
             self._browser = browser
             self._context = context
             self._browser_uses = 0
@@ -1530,6 +1534,7 @@ class Fetcher:
                 browser = self._browser
                 if browser is None:
                     raise RuntimeError("browser stack unavailable")
+                context = None
                 try:
                     async with asyncio.timeout(timeout):
                         context = await browser.new_context(
@@ -1537,20 +1542,26 @@ class Fetcher:
                             device_scale_factor=dpr,
                             locale="zh-CN",
                         )
-                        try:
-                            page = await context.new_page()
-                            await page.set_content(html, wait_until="load")
-                            await page.wait_for_timeout(250)
-                            png = await page.screenshot(
-                                full_page=True, type="png"
-                            )
-                        finally:
-                            await context.close()
+                        page = await context.new_page()
+                        await page.set_content(html, wait_until="load")
+                        await page.wait_for_timeout(250)
+                        png = await page.screenshot(
+                            full_page=True, type="png"
+                        )
                 finally:
+                    cancelled = False
+                    if context is not None:
+                        cancelled, _ = await self._await_cleanup_step_ex(
+                            self._close_context(context),
+                            timeout=self._CLEANUP_TIMEOUT,
+                            label="渲染临时 context 关闭",
+                        )
                     if idle_close is None:
                         self._touch_browser_activity()
                     else:
                         self._expire_browser_soon(idle_close)
+                    if cancelled:
+                        raise asyncio.CancelledError
         if not png.startswith(b"\x89PNG\r\n\x1a\n"):
             raise RuntimeError("local render produced a non-PNG payload")
         return png
@@ -1672,9 +1683,7 @@ class Fetcher:
                             ),
                         )
                     finally:
-                        if page is not None:
-                            await self._close_page(page)
-                        self._touch_browser_activity()
+                        await self._finish_browser_operation((page,), recycle=False)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1700,42 +1709,338 @@ class Fetcher:
                 raise RuntimeError("fetcher is shutting down")
             return await self._ensure_context_locked()
 
+    @staticmethod
+    async def _await_cleanup_step_ex(
+        coro,
+        *,
+        timeout: float,
+        label: str,
+        log_level: str = "warning",
+    ) -> tuple[bool, bool]:
+        """Run a cleanup awaitable with timeout while shielded from outer cancellation.
+
+        Returns ``(cancelled, failed)`` where ``cancelled`` indicates that a
+        ``CancelledError`` was observed (outer cancellation or inner cancellation)
+        and ``failed`` indicates an exception or timeout occurred.
+        """
+        log_fn = getattr(logger, log_level, logger.warning)
+
+        async def _runner() -> None:
+            async with asyncio.timeout(timeout):
+                await coro
+
+        task = asyncio.create_task(_runner())
+        cancelled = False
+        failed = False
+        logged_error = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+            except TimeoutError:
+                failed = True
+                logged_error = True
+                log_fn(f"[cs2] {label}超时({timeout:g}s)")
+                break
+            except Exception as exc:  # noqa: BLE001
+                failed = True
+                logged_error = True
+                log_fn(f"[cs2] {label}失败: {exc}")
+                break
+        if task.done() and not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                if isinstance(exc, TimeoutError):
+                    failed = True
+                    if not logged_error:
+                        log_fn(f"[cs2] {label}超时({timeout:g}s)")
+                elif isinstance(exc, Exception):
+                    failed = True
+                    if not logged_error:
+                        log_fn(f"[cs2] {label}失败: {exc}")
+                else:
+                    raise exc
+        return cancelled, failed
+
+    @classmethod
+    def _cleanup_xvfb_files(cls, display: str | None) -> None:
+        """Remove stale Xvfb lock/socket files when the owning process is gone."""
+        if not display or not isinstance(display, str) or not display.startswith(":"):
+            return
+        number = display[1:].split(".", 1)[0]
+        if not number.isdecimal():
+            return
+        lock_path = Path(f"/tmp/.X{number}-lock")
+        socket_path = Path(f"/tmp/.X11-unix/X{number}")
+        if lock_path.exists() and not cls._xvfb_lock_owner_alive(lock_path):
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug(f"[cs2] 清理残留 Xvfb lock 失败 {lock_path}: {exc}")
+        if socket_path.exists() and not cls._display_socket_alive(socket_path):
+            try:
+                socket_path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug(f"[cs2] 清理残留 Xvfb socket 失败 {socket_path}: {exc}")
+
+    @staticmethod
+    def _virtual_display_proc(vd):
+        vd_dict = getattr(vd, "__dict__", None)
+        if not isinstance(vd_dict, dict):
+            return None
+        for attr in ("_xvfb", "_proc", "proc"):
+            proc = vd_dict.get(attr)
+            if proc is not None and callable(getattr(proc, "poll", None)):
+                return proc
+        return None
+
+    @classmethod
+    def _virtual_display_display_str(cls, vd) -> str | None:
+        vd_dict = getattr(vd, "__dict__", None)
+        if not isinstance(vd_dict, dict):
+            return None
+        for attr in ("display", "_display"):
+            val = vd_dict.get(attr)
+            if isinstance(val, str) and val.startswith(":"):
+                return val
+            if isinstance(val, int) and val >= 0:
+                return f":{val}"
+        num = vd_dict.get("_display_num") or vd_dict.get("display_num")
+        if isinstance(num, int) and num >= 0:
+            return f":{num}"
+        return None
+
+    @classmethod
+    def _virtual_display_alive(cls, vd) -> bool:
+        proc = cls._virtual_display_proc(vd)
+        return proc is not None and proc.poll() is None
+
+    @classmethod
+    def _kill_virtual_display(cls, vd) -> None:
+        display = cls._virtual_display_display_str(vd)
+        for method_name in ("kill", "stop"):
+            method = getattr(vd, method_name, None)
+            if callable(method):
+                try:
+                    method()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[cs2] VirtualDisplay {method_name} 失败: {exc}")
+                break
+        proc = cls._virtual_display_proc(vd)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        cls._cleanup_xvfb_files(display)
+
+    async def _close_camoufox_cm(self, cm) -> bool:
+        """Exit an AsyncCamoufox context manager safely; returns True if cancelled."""
+        if cm is None:
+            return False
+        cancelled = False
+        aexit_failed = False
+        if hasattr(cm, "__aexit__"):
+            aexit = getattr(cm, "__aexit__", None)
+            if callable(aexit):
+                try:
+                    res = aexit(None, None, None)
+                except asyncio.CancelledError:
+                    cancelled = True
+                    aexit_failed = True
+                except Exception as exc:  # noqa: BLE001
+                    aexit_failed = True
+                    logger.warning(f"[cs2] Camoufox 上下文退出失败: {exc}")
+                else:
+                    if inspect.isawaitable(res):
+                        step_cancelled, step_failed = await self._await_cleanup_step_ex(
+                            res,
+                            timeout=self._CLEANUP_TIMEOUT,
+                            label="Camoufox 驱动关闭",
+                        )
+                        cancelled = cancelled or step_cancelled
+                        aexit_failed = aexit_failed or step_failed
+
+        # Only inspect real instance attributes in __dict__ so MagicMock test doubles
+        # never synthesize phantom _playwright/_virtual_display objects.
+        cm_dict = getattr(cm, "__dict__", None)
+        if isinstance(cm_dict, dict):
+            if aexit_failed:
+                cm_pw = cm_dict.get("_playwright") or cm_dict.get("playwright")
+                if cm_pw is not None and callable(getattr(cm_pw, "stop", None)):
+                    try:
+                        stop_res = cm_pw.stop()
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[cs2] Camoufox Playwright 兜底关闭失败: {exc}")
+                    else:
+                        if inspect.isawaitable(stop_res):
+                            step_cancelled, _ = await self._await_cleanup_step_ex(
+                                stop_res,
+                                timeout=self._CLEANUP_TIMEOUT,
+                                label="Camoufox Playwright 兜底关闭",
+                            )
+                            cancelled = cancelled or step_cancelled
+
+                # PlaywrightContextManager stores _connection; stop_async() kills node run-driver
+                cm_conn = cm_dict.get("_connection")
+                if cm_conn is not None and callable(getattr(cm_conn, "stop_async", None)):
+                    try:
+                        conn_res = cm_conn.stop_async()
+                    except asyncio.CancelledError:
+                        cancelled = True
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(f"[cs2] Camoufox Connection 兜底关闭失败: {exc}")
+                    else:
+                        if inspect.isawaitable(conn_res):
+                            step_cancelled, _ = await self._await_cleanup_step_ex(
+                                conn_res,
+                                timeout=self._CLEANUP_TIMEOUT,
+                                label="Camoufox Connection 兜底关闭",
+                            )
+                            cancelled = cancelled or step_cancelled
+
+            vd = cm_dict.get("_virtual_display") or cm_dict.get("virtual_display")
+            if vd is not None:
+                if aexit_failed or self._virtual_display_alive(vd):
+                    self._kill_virtual_display(vd)
+                else:
+                    self._cleanup_xvfb_files(self._virtual_display_display_str(vd))
+        return cancelled
+
+    async def _close_browser_and_driver(
+        self,
+        *,
+        browser,
+        pw,
+        camoufox_cm,
+    ) -> bool:
+        """Close browser, Playwright driver, and Camoufox cm; returns True if cancelled."""
+        cancelled = False
+        if browser is not None:
+            close_fn = getattr(browser, "close", None)
+            if callable(close_fn):
+                try:
+                    close_res = close_fn()
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[cs2] 浏览器关闭失败: {exc}")
+                else:
+                    if inspect.isawaitable(close_res):
+                        step_cancelled, _ = await self._await_cleanup_step_ex(
+                            close_res,
+                            timeout=self._CLEANUP_TIMEOUT,
+                            label="浏览器关闭",
+                        )
+                        cancelled = cancelled or step_cancelled
+
+        if pw is not None:
+            stop_fn = getattr(pw, "stop", None)
+            if callable(stop_fn):
+                try:
+                    stop_res = stop_fn()
+                except asyncio.CancelledError:
+                    cancelled = True
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(f"[cs2] Playwright 关闭失败: {exc}")
+                else:
+                    if inspect.isawaitable(stop_res):
+                        step_cancelled, _ = await self._await_cleanup_step_ex(
+                            stop_res,
+                            timeout=self._CLEANUP_TIMEOUT,
+                            label="Playwright 关闭",
+                        )
+                        cancelled = cancelled or step_cancelled
+
+        if camoufox_cm is not None:
+            if await self._close_camoufox_cm(camoufox_cm):
+                cancelled = True
+
+        return cancelled
+
+    async def _finish_browser_operation(
+        self,
+        pages,
+        *,
+        recycle: bool = True,
+        touch: bool = True,
+    ) -> None:
+        """Close pages, optionally recycle browser, and touch activity without losing cleanup on cancel."""
+        cancelled = False
+        for page in pages:
+            if page is None:
+                continue
+            step_cancelled, _ = await self._await_cleanup_step_ex(
+                self._close_page(page),
+                timeout=self._CLEANUP_TIMEOUT,
+                label="浏览器页面关闭",
+            )
+            cancelled = cancelled or step_cancelled
+        if recycle:
+            try:
+                await self._recycle_browser_if_needed()
+            except asyncio.CancelledError:
+                cancelled = True
+        if touch:
+            self._touch_browser_activity()
+        if cancelled:
+            raise asyncio.CancelledError
+
     async def _close_playwright_stack(self, *, stop_xvfb: bool) -> None:
-        """Close Playwright resources. Caller must hold ``_lifecycle_lock``."""
-        context, browser, pw = self._context, self._browser, self._pw
-        self._context = self._browser = self._pw = None
+        """Close Playwright/Camoufox resources. Caller must hold ``_lifecycle_lock``."""
+        context = self._context
+        browser = self._browser
+        pw = self._pw
+        camoufox_cm = self._camoufox_cm
+        self._context = self._browser = self._pw = self._camoufox_cm = None
         self._browser_uses = 0
         self._browser_started_at = None
-        try:
-            if context:
-                try:
-                    await self._save_storage_state(context=context)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(f"[cs2] 浏览器栈关闭前保存验证状态失败: {exc}")
-                await self._close_context(context)
-        finally:
-            try:
-                if browser:
-                    await browser.close()
-            except Exception as exc:  # cleanup failure is useful but non-fatal
-                logger.warning(f"[cs2] Chromium 关闭失败: {exc}")
-            finally:
-                if pw:
-                    try:
-                        await pw.stop()
-                    except Exception as exc:
-                        logger.warning(f"[cs2] Playwright 关闭失败: {exc}")
+
+        cancelled = False
+        if context is not None:
+            step_cancelled, _ = await self._await_cleanup_step_ex(
+                self._save_storage_state(context=context),
+                timeout=self._CLEANUP_TIMEOUT,
+                label="浏览器栈关闭前保存验证状态",
+                log_level="debug",
+            )
+            cancelled = cancelled or step_cancelled
+            step_cancelled, _ = await self._await_cleanup_step_ex(
+                self._close_context(context),
+                timeout=self._CLEANUP_TIMEOUT,
+                label="浏览器 context 关闭",
+            )
+            cancelled = cancelled or step_cancelled
+
+        if await self._close_browser_and_driver(
+            browser=browser,
+            pw=pw,
+            camoufox_cm=camoufox_cm,
+        ):
+            cancelled = True
 
         if stop_xvfb:
             xvfb = self._xvfb_proc
+            display = self._display
             self._xvfb_proc = None
             self._display = None
             if xvfb and xvfb.poll() is None:
                 xvfb.terminate()
-                try:
-                    await asyncio.to_thread(xvfb.wait, 5)
-                except subprocess.TimeoutExpired:
+                step_cancelled, _ = await self._await_cleanup_step_ex(
+                    asyncio.to_thread(xvfb.wait, 5),
+                    timeout=6.0,
+                    label="Xvfb 退出等待",
+                )
+                cancelled = cancelled or step_cancelled
+                if xvfb.poll() is None:
                     xvfb.kill()
+            self._cleanup_xvfb_files(display)
+
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _recycle_browser_if_needed(self) -> None:
         """Rebuild the Playwright stack after a browser operation.
@@ -1799,27 +2104,32 @@ class Fetcher:
                 if remaining > 0:
                     await asyncio.sleep(max(0.05, min(remaining, 15.0)))
                     continue
-                # Timeout elapsed: attempt graceful release without disrupting active operations
+                # Timeout elapsed: attempt to acquire operation lock without stalling active ops
                 try:
-                    async with asyncio.timeout(2.0):
-                        async with self._browser_operation_lock:
-                            async with self._lifecycle_lock:
-                                if self._closing or self._browser is None:
-                                    break
-                                if time.monotonic() - self._last_browser_activity >= timeout:
-                                    backend = str(
-                                        getattr(self.cfg, "cs2_browser_backend", "camoufox")
-                                        or "camoufox"
-                                    ).capitalize()
-                                    logger.info(
-                                        f"[cs2] {backend} 浏览器空闲超过 {timeout} 秒，"
-                                        "主动关闭浏览器栈以彻底释放内存(平时 0 MB)"
-                                    )
-                                    await self._close_playwright_stack(stop_xvfb=False)
-                                    break
+                    await asyncio.wait_for(
+                        self._browser_operation_lock.acquire(), timeout=2.0
+                    )
                 except (asyncio.TimeoutError, TimeoutError):
                     # Operation lock was held by an in-flight request; retry on next tick
                     await asyncio.sleep(5.0)
+                    continue
+                try:
+                    async with self._lifecycle_lock:
+                        if self._closing or self._browser is None:
+                            break
+                        if time.monotonic() - self._last_browser_activity >= timeout:
+                            backend = str(
+                                getattr(self.cfg, "cs2_browser_backend", "camoufox")
+                                or "camoufox"
+                            ).capitalize()
+                            logger.info(
+                                f"[cs2] {backend} 浏览器空闲超过 {timeout} 秒，"
+                                "主动关闭浏览器栈以彻底释放内存(平时 0 MB)"
+                            )
+                            await self._close_playwright_stack(stop_xvfb=False)
+                            break
+                finally:
+                    self._browser_operation_lock.release()
         except asyncio.CancelledError:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -2379,8 +2689,7 @@ class Fetcher:
                         warm_url, unique_urls, normalized_priority, out
                     )
                 finally:
-                    await self._recycle_browser_if_needed()
-                    self._touch_browser_activity()
+                    await self._finish_browser_operation((), recycle=True)
 
     async def _get_logos_via_browser(
         self,
@@ -2479,5 +2788,4 @@ class Fetcher:
             await asyncio.gather(*(_worker(p) for p in pages))
             return out
         finally:
-            for page in pages:
-                await self._close_page(page)
+            await self._finish_browser_operation(pages, recycle=False, touch=False)
