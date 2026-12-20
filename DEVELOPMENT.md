@@ -1,449 +1,240 @@
 # CS2 Results 插件开发文档
 
 本文档面向继续维护和扩展 `astrbot_plugin_cs2_results` 的开发者。当前开发基线为
-`v1.8.1`（2026-10-31），目标运行时是 AstrBot `>=4.25.3,<5` 与
+`v2.0.0`（2026-12-20），目标运行时为 Python `>=3.11`、AstrBot `>=4.25.3,<5` 与
 NapCat/OneBot v11。
 
 ## 1. 项目定位
 
 本项目是 [canxiaocai/cs2-event-bot](https://github.com/canxiaocai/cs2-event-bot)
-的 AstrBot 移植版。它保留原始项目的 HLTV 赛事追踪、逐图战报、赛程查询和订阅告警
-逻辑，同时增加 AstrBot 命令、LLM Function Calling、AstrBot T2I 渲染和主动消息投递。
+的 AstrBot 移植版，并在 v2.0.0 完成全面模块化重构。它保留并扩展了 HLTV 赛事追踪、
+逐图战报、开赛/收官卡、Major 赛段赛况、每日晨报、赛程对阵、排名/交手/选手对比与
+订阅告警能力，同时提供原生 AstrBot 命令、LLM Function Calling、独立沙箱离线卡片渲染、
+统一 SQLite v10 状态库与主动消息 Outbox 投递。
 
 主要能力：
 
-- 自动追踪 HLTV 顶级赛事直播，并在每张地图结束后推送战报卡。
-- 推送开赛提醒，支持群级、战队级和选手级订阅。
-- 查询未来赛事、当前比赛日、赛事赛程和指定战队近期比赛。
-- 支持 `/cs2 查询 选手|战队` 详情卡，展示选手近期数据、战队阵容与排名。
-- 支持 `/cs2 交手 <战队A> <战队B>`（H2H）查询两队历史交手战绩（近 6 个月交手记录与历史全战绩）。
-- 支持群个性化推送模式：全量逐图 (`full`) / 仅系列赛完赛卡 (`concise`) / 仅本群主队 (`home`)。
-- 支持群免打扰静音时段设置 (`/cs2 静音`)，夜间避免打扰，由次日晨报聚合。
-- 支持每日晨报系统 (`/cs2 晨报`)，每天 08:30 定时推送昨夜完赛战报与今日焦点赛程汇总。
-- 轮询 HLTV RSS，翻译资讯，并向订阅会话推送资讯卡。
-- 将赛事、排名、交手历史、资讯查询注册为 AstrBot LLM 工具。
-- 使用持久化 outbox 处理战报、资讯和晨报投递的重试、禁群顺延、死信和重启恢复。
-- 支持通过 noVNC/x11vnc 人工完成 Cloudflare Turnstile，并持久化浏览器登录状态。
+- 自动追踪 HLTV 顶级赛事直播，在开赛、每张地图结束、Major 瑞士轮赛段结束与赛事收官时推送卡片。
+- 支持群个性化推送模式：全量逐图（`full`）/ 仅系列赛完赛卡（`concise`）/ 仅本群主队（`home`）。
+- 支持群夜间免打扰静音时段（`/cs2 静音`）、每日晨报（`/cs2 晨报`，默认 `08:30`）与群设置总览（`/cs2 设置`）。
+- 支持 `/cs2 赛事`、`/cs2 日程`、`/cs2 赛程 [赛事名]`、`/cs2 战况 <战队>`、`/cs2 排名 [vrs|hltv]`、`/cs2 交手`、`/cs2 查询 选手|战队` 与 `/cs2 对比 <选手A> <选手B> [选手C]`。
+- 支持群级、战队级和选手级订阅，结合中文外号词典与青训/高歧义词隔离实现精准 `@` 提醒。
+- 轮询 HLTV RSS，经条件请求、去重与对话型 LLM 翻译后向订阅会话推送资讯卡。
+- 注册 10 个 AstrBot LLM Function Calling 工具。
+- 使用统一 SQLite v10 Outbox 处理 6 类主动投递的重试、禁言顺延、不可达退订、死信重放与重启恢复。
 
 ## 2. 总体架构
 
+v2.0.0 采用显式依赖注入的分层架构，彻底移除了旧版单体全局状态与 NoneBot 兼容垫片：
+
 ```text
-AstrBot 事件/命令/LLM 工具
-            |
-            v
-    Cs2ResultsPlugin (main.py)
-            |
-            +--> 命令解析、权限、冷却、收件人计算
-            |
-            +--> Fetcher --> HLTV / RSS / 图片 CDN
-            |        |
-            |        +--> curl_cffi 优先
-            |        +--> Playwright 回退
-            |
-            +--> hltv.py 解析领域模型
-            |
-            +--> render.py 生成 HTML，由 Fetcher 本地渲染 PNG（远端 T2I 兜底）
-            |
-            +--> store.py 持久化订阅、去重、缓存和 outbox
-            |
-            +--> DeliveryWorker 主动发送 PNG 到群
+AstrBot 事件 / 命令 / OneBot Notice / LLM 工具
+                    |
+                    v
+    main.py (薄入口) -> core/adapters/astrbot.py (Cs2ResultsPlugin)
+                    |
+                    v
+        core/runtime.py (PluginRuntime 显式容器，零模块全局状态)
+          |
+          +--> core/storage/     异步单写线程 SQLite v10 + 文件缓存 + 统一 Outbox
+          +--> core/scraper/     公平优先级门禁 + RPM 限流 + aiohttp 抓取 + Valve VRS + ChallengeHandler
+          +--> core/parsers/     HLTV HTML / RSS / 赛事 / 收官 / 档案纯函数解析器
+          +--> core/rendering/   独立离线零 JS 沙箱 CardRenderer + BASE_CSS 主题 + 4 类卡片模块
+          +--> core/services/    aliases / entities / delivery / news / finale / tracker / queries
 ```
 
-自动推送与命令查询是两条并行的链路：
+三条核心数据流彼此解耦：
 
 ```text
-自动推送:
-定时扫描 -> 发现直播/补报 -> 追踪比赛 -> 生成战报 -> outbox -> 群
+自动战报 / 收官 / 晨报:
+MatchTrackerService / FinaleService -> 解析 -> CardRenderer 渲染 PNG -> StorageBundle.outbox -> DeliveryWorker -> QQ 群
 
-用户查询:
-/cs2 命令或 LLM 工具 -> 读取缓存/抓取 -> 渲染卡片 -> 当前会话
+用户查询 / LLM 工具:
+Cs2ResultsPlugin -> QueryService -> 读取缓存 / Fetcher -> CardRenderer -> CommandResult -> 当前会话
 
-资讯推送:
-RSS 轮询 -> 去重 -> LLM 翻译 -> 渲染 -> 资讯 outbox -> DeliveryWorker -> RSS 订阅会话
+RSS 资讯推送:
+NewsService -> 条件请求 RSS -> GUID 去重 -> 对话型 LLM 翻译 -> CardRenderer -> 统一 Outbox -> DeliveryWorker -> 订阅会话
 ```
 
 ## 3. 目录职责
 
-| 文件 | 职责 |
+| 路径 | 职责 |
 | --- | --- |
-| `main.py` | AstrBot 入口、命令路由、后台任务、赛事追踪、收件人计算和 LLM 工具 |
-| `config.py` | Pydantic 配置模型、默认值和跨字段校验 |
-| `_conf_schema.json` | AstrBot WebUI 配置表 |
-| `fetcher.py` | 抓取、缓存、限流、Cloudflare 退避、Playwright 状态复用和人工验证 |
-| `hltv.py` | HLTV HTML/JSON 解析和领域数据模型 |
-| `store.py` | SQLite 状态库、JSON 状态、图片/页面缓存、战报与资讯 outbox |
-| `delivery.py` | 消费战报和资讯投递，处理重试、禁言顺延、退订清理和死信 |
-| `render.py` | 战报、开赛、赛程、资讯、选手/战队详情和帮助卡的 HTML/PNG 渲染 |
-| `news.py` | HLTV RSS 轮询、翻译、去重、持久化入队和提及匹配 |
-| `news_entities.py` | 本地战队/选手实体匹配，不调用 LLM 做命名实体识别 |
-| `names.py` | 战队/选手名字归一化、本地解析和别名处理 |
-| `majors.py` | Major 冠军星标数据 |
-| `security.py` | 比赛 ID/URL 输入白名单校验 |
-| `tests/` | 单元测试和最小 AstrBot 测试桩 |
-| `docs/images/` | README 使用的功能预览图 |
+| `main.py` | 19 行薄入口：将插件根目录加入 `sys.path` 并重导出 `Cs2ResultsPlugin` |
+| `metadata.yaml` / `.astrbot-plugin/i18n/` | AstrBot 插件元信息与中英文描述 |
+| `_conf_schema.json` / `core/config.py` | AstrBot WebUI 配置表与 Pydantic `Config`（100% 字段对齐，`extra="ignore"`） |
+| `core/security.py` | `hltv_match_url()` 白名单校验、`validate_hhmm()` 时间校验、`redact_proxy_url()` 脱敏 |
+| `core/runtime.py` | `PluginRuntime` 容器，统一管理所有服务实例、后台任务生命周期与无泄漏重载 |
+| `core/domain/models.py` | 全链路强类型领域模型（比赛、赛程、档案、排名、收官、Major 赛段、资讯、Outbox、订阅） |
+| `core/domain/errors.py` | 分级异常体系与结构化 `CommandResult`（替代旧版异常控制流） |
+| `core/domain/majors.py` | Major 历史冠军星标数据与昵称冲突消歧 |
+| `core/storage/db.py` | 异步单写线程 SQLite 引擎（WAL、`busy_timeout=15000`）与 v1..v10 自动迁移 |
+| `core/storage/subscriptions.py` | 群订阅、推送模式、静音时段、晨报开关、个人目标与 UMO 读写 |
+| `core/storage/catalog.py` | 白名单、去重记录、战队名录、VRS 排名、选手队伍缓存、收官状态、Major 赛段缓存、RSS 状态 |
+| `core/storage/outbox.py` | 统一通用 Outbox（支持 `map`/`start`/`morning`/`finale`/`major_stage`/`news` 6 类投递） |
+| `core/storage/cache.py` | 原子写文件缓存（HTML 页面与 Logo 图片）与周期清理 |
+| `core/scraper/gate.py` | `FairPriorityGate`、滑动窗口 `RpmLimiter` 与指数 `ChallengeBackoff` |
+| `core/scraper/http_client.py` | 基于 `aiohttp` 的标准传输层、重定向后 Host 白名单、域名隔离 Cookie、代理脱敏与 304 条件请求 |
+| `core/scraper/challenge.py` | 纯挑战/拦截页识别、XML 就绪检测与可插拔 `ChallengeHandler` 协议 |
+| `core/scraper/vrs_source.py` | Valve 官方 GitHub 仓库（`ValveSoftware/counterstrike_regional_standings`）VRS 直连解析 |
+| `core/scraper/fetcher.py` | 单飞去重（`_inflight`）+ SWR 缓存 `Fetcher` 门面与只读健康检查 `check_health()` |
+| `core/parsers/` | `common.py`、`matches.py`、`events.py`、`finale.py`、`profiles.py`、`rss.py` 纯解析模块 |
+| `core/rendering/engine.py` | 独立沙箱 `CardRenderer`、真 LRU 字节限额 `PngCache`、自适应视口与瘦身 T2I 兜底 |
+| `core/rendering/theme.py` | 暖米色设计系统（`BASE_CSS`）、默认转义原语 `esc()` 与 `RawHtml` |
+| `core/rendering/*_cards.py` | `match_cards.py`、`schedule_cards.py`、`profile_cards.py`、`digest_cards.py` 卡片构造器 |
+| `core/services/aliases.py` | 中英文战队/选手俗称映射、规范化、排名仲裁与安全退订匹配 |
+| `core/services/entities.py` | RSS 本地实体匹配（含高歧义英文词与青训/分队负向前瞻隔离） |
+| `core/services/delivery.py` | `DeliveryWorker` 统一消费 6 类 Outbox、错误分类、禁言即时唤醒与死信管理 |
+| `core/services/news_service.py` | RSS 轮询、对话型 LLM 筛选/翻译、突发限流与静音顺延入队 |
+| `core/services/finale_service.py` | 赛事收官卡与 Major 多赛段晋级表检测、宽限重抓与 SQLite 30 天缓存 |
+| `core/services/tracker.py` | `MatchTrackerService` 直播追踪、补报、白名单/名录/VRS 同步、每日晨报与周期清理 |
+| `core/services/queries.py` | `QueryService` 命令路由、单飞赛程查询、权限/参数校验与结构化 `CommandResult` |
+| `core/adapters/astrbot.py` | 原生 `Cs2ResultsPlugin(Star)` 适配层：命令入口、Notice 处理、10 个 LLM 工具与 T2I 绑定 |
+| `tests/` | 单元测试、最小 AstrBot 测试桩与脱敏 HLTV HTML fixture（`tests/fixtures/`） |
+| `.github/workflows/ci.yml` | GitHub Actions CI（Python 3.11 / 3.12 自动执行 `ruff check .` 与 `pytest -q`） |
+| `scripts/build_release.ps1` | 发布 ZIP 打包脚本（自动排除测试、CI、本地字体、缓存与开发配置） |
 
-## 4. AstrBot 接入
+## 4. AstrBot 接入与运行时生命周期
 
-### 4.1 插件入口
+### 4.1 插件入口与 `PluginRuntime`
 
-入口类是 `Cs2ResultsPlugin(Star)`。
+入口类 `Cs2ResultsPlugin(Star)` 位于 `core/adapters/astrbot.py`，根目录 `main.py` 仅做路径挂载与重导出。
 
 `initialize()` 负责：
 
-1. 保存 AstrBot `Context`。
-2. 将 WebUI 配置转换为 `Config`。
-3. 读取 AstrBot 管理员 QQ 列表。
-4. 创建 `Fetcher` 和 `DeliveryWorker`。
-5. 将 `self.html_render` 绑定到渲染模块。
-6. 启动轮询、outbox、资讯、赛事预热和每日任务。
+1. 将 WebUI 配置解析为 `Config`（自动忽略已废弃的旧版配置键，并对历史遗留后端值平滑回退为 `camoufox`）。
+2. 解析数据目录、AstrBot 管理员 QQ 列表与本机 T2I 回调。
+3. 构造单一 `PluginRuntime` 实例（持有 `storage`、`fetcher`、`renderer`、`delivery`、`finale`、`tracker`、`news`、`queries` 与全部后台任务句柄）。
+4. 调用 `await runtime.start()` 完成 SQLite 建库/迁移、配置订阅同步与后台循环拉起。
 
-`terminate()` 负责取消全部后台任务、释放 outbox claim，并关闭 Playwright/Xvfb 与
-人工验证辅助进程。
+`terminate()` 调用 `await runtime.stop()`，按顺序置位停止信号、取消并等待所有后台任务退出、关闭 `queries`、`fetcher`、`renderer` 浏览器与 SQLite 单写线程，确保 AstrBot 重载插件时零任务/句柄泄漏。
 
-### 4.2 事件和命令
+### 4.2 原生事件、命令与权限
 
-- `@filter.command("cs2")` 是唯一公开命令入口。
-- `remember_origins()` 记录主动推送所需的 `unified_msg_origin`。
-- `handle_onebot_notice()` 处理机器人离群、成员退群、群禁言和解除禁言。
-- 命令统一进入 `handle_cs2()`，再按子命令分发。
-- 管理命令只在调试群或超级管理员私聊中可见和可用。
+v2.0.0 采用原生 AstrBot 事件模型与结构化返回值，彻底告别旧版兼容垫片与异常控制流：
 
-命令层通过以下适配对象复用原 NoneBot 风格核心：
-
-| 适配对象 | 作用 |
-| --- | --- |
-| `_LegacyEvent` | 将 AstrBot 事件暴露为原代码使用的 `group_id`、`user_id`、`sender` 等属性 |
-| `_CommandContext` | 将 `send()` / `finish()` 转为 AstrBot `MessageChain` 和 `event.send()` |
-| `_LegacyCommand` | 通过 `ContextVar` 让旧核心调用 `cs2.send()` / `cs2.finish()` |
+- `@filter.command("cs2")` 为唯一公开命令入口，构造 `CommandContext` 调用 `QueryService.dispatch()`，返回结构化 `CommandResult(messages, images, ok, summary, error_code, mentions)`。
+- 适配层 `_send_result()` 显式区分 `Comp.Plain` 与 `Comp.Image.fromBytes`，不会误将普通文本路径当作本地图片读取。
+- 所有 5 组群管理命令族（`订阅`/`退订`/`取消`、`模式`、`静音`、`晨报`、`资讯订阅`/`资讯退订`，大小写不敏感）均统一通过 `_resolve_member_role()` 校验群主/群管理员/AstrBot 管理员身份。
+- `remember_origins()` 在内存缓存已记录 UMO，未变化时 0 次 SQLite 写入。
+- `handle_onebot_notice()` 防御非 dict `raw_message` 与非法 ID；收到 `lift_ban` 时立刻调用 `delivery.clear_group_mute(gid)` 唤醒顺延队列；收到机器人退群/被踢时原子退订该群的战报与资讯两类订阅。
 
 ### 4.3 主动发送
 
-主动发送依赖 `unified_msg_origin`，格式为：
-
-```text
-<platform_id>:GroupMessage:<group_id>
-<platform_id>:FriendMessage:<user_id>
-```
-
-群会话优先使用数据库中记录的 origin，缺失时回退到当前 `aiocqhttp` 平台实例。
-`DeliveryWorker` 通过 `Context.send_message(umo, MessageChain)` 发送。
-
-### 4.4 卡片渲染
-
-`render.py` 只负责构造 HTML，截图由两条链路完成，默认走本地：
-
-```python
-# 1) 本地：复用抓取层同一个 Camoufox，独立 context + full_page 截图
-png = await fetcher.render_html(html)
-
-# 2) 兜底：AstrBot 远程 T2I，包在 60 秒超时内
-await asyncio.wait_for(
-    self.html_render(
-        html,
-        {},
-        return_url=False,
-        options={"type": "png", "full_page": True, "scale": "device"},
-    ),
-    timeout=60,
-)
-```
-
-- `render.py` 通过 `bind_html_renderer()` 注入渲染器，本身不关心是本地还是远端。
-- 渲染结果必须通过 PNG 文件头校验，否则抛错，绝不把错误页当图片缓存或发送。
-- 远端 T2I 只作为兜底：卡片 HTML 约 180KB（内嵌字体），公共 T2I 服务通常限制
-  20KB 级请求体，必然 413/502，且 AstrBot 的 `download_image_by_url()` 不校验状态码，
-  会把错误页当图片存下来。因此不能依赖远端渲染。
-- 本地渲染结束后会调用 `_expire_browser_soon()`，让空闲看门狗在约 60 秒后释放
-  整个浏览器栈（详见 10.1）。
+主动发送依赖 `unified_msg_origin`（`<platform_id>:GroupMessage:<group_id>` / `<platform_id>:FriendMessage:<user_id>`），优先读取 SQLite 中保存的 origin，缺失时回退当前 `aiocqhttp` 平台实例；每次发送均为每条消息独立构造新的 `MessageChain` 组件实例，避免跨群共享可变组件对象。
 
 ## 5. 后台任务
 
-插件启动后主要运行以下任务：
+`PluginRuntime.start()` 通过 `_spawn_background()` 登记并去重以下后台任务：
 
-| 任务 | 作用 |
+| 任务名 | 调度方式 | 职责 |
+| --- | --- | --- |
+| `poll-loop` | 持续循环 | 串行公平调度直播扫描、单场追踪、补报扫描与到期赛事收官检查 |
+| `outbox-loop` | 事件驱动循环 | 消费统一 `outbox_deliveries`（6 类投递），支持即时唤醒与租约续期 |
+| `startup-refresh` | 启动异步初始化 | 延迟后预热 Logo、名录、VRS 与按需补推当日晨报 |
+| `news-poll` | 周期循环 | 按 `cs2_news_poll_interval` 轮询 HLTV RSS |
+| `event-warm-loop` | 固定间隔 | 保鲜进行中赛事的赛程页缓存（有活跃直播时自动避让） |
+| `featured-loop` | 每日定时 | 每日 `cs2_featured_refresh_hour:00` 刷新白名单、Logo 与名录 |
+| `cleanup-loop` | 每日定时 | 每日 `cs2_cache_cleanup_hour:20` 清理过期缓存、旧 Outbox 载荷与数据库维护 |
+| `vrs-loop` | 每日定时 | 每日 `cs2_vrs_refresh_hour:30` 刷新 Valve VRS 排名 |
+| `morning-report-loop` | 每日定时 | 按 `cs2_morning_report_time`（北京时间）生成并投递每日晨报 |
+
+所有每日任务通过 `_run_daily()` 维护 `last_run_date` 并防止提前唤醒导致的同日毫秒级双触发；异常回调使用标准库 `logger.error(..., exc_info=exc)` 记录。
+
+## 6. 赛事追踪与收官流程
+
+- **启动顺序保障**：存在订阅群且白名单为空时，`poll_once()` 保证先完成首次 `refresh_whitelist()` 再进入 `scan_live()`。
+- **公平调度**：`poll_once()` 限制单轮连续直播追踪突发次数，并在超期 `scan_backstop()` 与 `check_due_events()` 之间轮换额度，避免并发直播饿死补报或收官检测。
+- **推送模式语义**：`concise` 模式独立记录 `concise:final` 投递键，仅在 `series_over=True` 时推送最终决胜图（并在决胜图提前一轮结束时自动补齐）；`home` 模式只推送本群主队相关比赛。
+- **卡死追踪清理**：`_prune_stuck_follows()` 仅在比分/完赛图/Rating 指纹真实变化时刷新进展时间戳，并在超过 `cs2_stuck_follow_hours` 后清理长期挂起场次。
+- **收官与 Major 多赛段**：常规轮询传入 `force_earlier=False` 不覆盖未来结束时间，系列赛完赛时传入 `force_earlier=True` 且强制 `max_age=0` 消除 4 小时缓存延迟；Major 各赛段 HTML 与参赛队落库 30 天 `major_stage_cache`（不受 24 小时文件缓存清理影响），支持 2 赛段/3 赛段 Major 动态组合并在缺 MVP/阵容时按 `cs2_event_finale_grace_*` 宽限重抓。
+
+## 7. 持久化（SQLite v10）
+
+运行时数据位于 `<AstrBot data>/plugin_data/cs2_results/`，核心数据库为 `state.sqlite3`（当前 schema 版本 **`10`**）：
+
+- 通过独立单线程 `ThreadPoolExecutor(max_workers=1)` 串行化全部 SQLite 操作，启用 `journal_mode=WAL`、`synchronous=NORMAL`、`foreign_keys=ON`、`busy_timeout=15000`，避免阻塞事件循环与 `database is locked`。
+- 启动时自动按序从 v1..v9 迁移至 v10，并幂等导入全部旧版 JSON 状态文件，完整保留历史订阅、排名与待发队列。
+
+### 7.1 核心数据表（v10）
+
+| 表名 | 用途 |
 | --- | --- |
-| `_poll_loop` | 串行调度 `/matches` 扫描、补报和直播比赛轮询 |
-| `_outbox_loop` | 持续消费战报和资讯两类持久化投递队列 |
-| `NewsService.poll_loop` | 按配置轮询 HLTV RSS |
-| `_run_interval(_job_warm_event)` | 保鲜“正在进行”赛事的赛程页缓存 |
-| `_run_daily(_job_featured)` | 每日刷新赛事白名单、logo 和本地名录 |
-| `_run_daily(_job_cleanup)` | 每日清理页面、logo、去重和投递记录 |
-| `_run_daily(_job_vrs)` | 每日刷新 Valve 世界排名快照 |
-
-所有后台任务都通过 `_spawn_background()` 登记。命名相同的任务会被去重，
-关闭插件时会统一取消并等待退出。
-
-## 6. 赛事追踪流程
-
-### 6.1 白名单
-
-`refresh_whitelist()` 抓取 HLTV `/events`，解析 `#FEATURED` 和 `.big-event`，
-写入本地白名单。`cs2_force_include_events` 和 `cs2_force_exclude_events`
-可以覆盖自动结果。
-
-### 6.2 扫描直播
-
-`scan_live()` 抓取 `/matches`，同时考虑：
-
-- 白名单赛事。
-- 个人战队订阅。
-- 被订阅选手的当前所属队伍。
-
-符合条件的新比赛会加入 `_followed`。
-
-### 6.3 轮询比赛
-
-`follow_match()` 抓取比赛页并完成：
-
-- 解析大场、小图、比分、选手 Rating、阵容和 VRS。
-- 补齐队标和赛事 logo。
-- 顺路刷新本地战队/选手名录。
-- 计算本场收件群及每群要 `@` 的成员。
-- 第一次发现比赛时生成开赛卡。
-- 每发现一张已完成且尚未推送的地图，就生成一张战报卡。
-
-轮询间隔根据当前地图回合数自适应，并受全局抓取节流影响。
-
-### 6.4 补报
-
-`scan_backstop()` 从 `/results` 查找最近结束但未完整推送的比赛，重新纳入追踪。
-首次启动使用更宽的窗口，用于覆盖机器人离线过夜的情况。
-
-## 7. 持久化
-
-运行数据目录：
-
-```text
-<AstrBot data>/plugin_data/cs2_results/
-```
-
-### 7.1 SQLite
-
-数据库文件为 `<AstrBot data>/plugin_data/cs2_results/state.sqlite3`，当前 schema 版本为 `8`，主要表：
-
-| 表 | 用途 |
-| --- | --- |
-| `metadata` | schema 版本、刷新时间、会话 origin 等键值状态 |
-| `subscriptions` | 群级战报订阅（含推送模式 `mode`、静音时段与晨报开关） |
-| `subscription_targets` | 群内用户的战队/选手订阅 |
+| `metadata` | `schema_version`、各任务最近刷新时间、会话 origin 等键值状态 |
+| `subscriptions` | 群订阅、推送模式（`full`/`concise`/`home`）、静音时段与晨报开关 |
+| `subscription_targets` | 群内用户的个人战队/选手订阅 |
 | `player_team_cache` | 选手当前所属队伍缓存 |
-| `team_index` | 本地战队名录（含世界排名、名次变化、Logo 与国家） |
-| `vrs_ranking` | Valve 世界排名（含积分、赛区、Logo 与国家） |
-| `delivery_batches` | 每个 `(match_id, map_key)` 的 PNG 载荷 |
-| `deliveries` | 每个群的投递状态、尝试次数、lease 和 mentions |
-| `news_deliveries` | 每条资讯在每个订阅会话中的投递状态和 mentions |
-| `morning_reports` | 每日 08:30 晨报聚合推送记录 |
+| `team_index` | 本地战队名录（排名、名次变化、Logo 与国家） |
+| `vrs_ranking` | Valve VRS 世界排名（按 `team_id` 键控，兼容同队多阵容消歧） |
+| `whitelist_events` | 顶级赛事白名单（替代旧版 JSON） |
+| `pushed_maps` / `done_matches` | 已推地图与已完赛去重记录（替代旧版 JSON） |
+| `event_logos` | 赛事 Logo URL 映射（替代旧版 JSON） |
+| `event_finale_state` / `event_finale_pushes` | 赛事收官状态、持久化 `end_unix`、宽限重试计数与已推记录 |
+| `major_stage_cache` | 30 天 Major 多赛段 HTML 与参赛队缓存 |
+| `morning_reports` | 每日晨报推送记录 |
+| `news_subscribers` / `news_seen_guids` / `news_http_cache` | RSS 订阅会话、GUID 去重与 ETag/Last-Modified/XML 缓存（替代旧版 JSON） |
+| `outbox_batches` | 统一 Outbox 批次与已落盘 PNG/文本载荷元数据（6 类：`map`/`start`/`morning`/`finale`/`major_stage`/`news`） |
+| `outbox_deliveries` | 统一逐目标投递状态机（`pending`/`sent`/`retry`/`dead`/`cancelled`/`expired`）、租约与 mentions |
 
-Outbox 的关键语义：
+### 7.2 Outbox 关键语义
 
-- 战报卡片先写入 `delivery_batches`，再进入 `deliveries`。
-- 资讯卡片先渲染并写入 `delivery_batches`，再按完整 UMO 写入
-  `news_deliveries`；GUID 只在成功入队后标记为已见。
-- 只有成功发送才标记为 `sent`。
-- 普通失败使用有上限的指数退避。
-- 群禁言会顺延且不消耗重试次数。
-- 永久失败会进入 `dead` 或自动退订不可达群。
-- 重启后仍可继续投递已经生成的战报或资讯载荷。
+- **Payload-first**：先完成卡片渲染与文件原子落盘，再通过 `prepare_and_commit_batch()` 写入 SQLite，杜绝渲染异常留下空载荷孤儿记录。
+- **错误分级**：连接建立前网络异常归类为可重试 `transient`；发送后超时归类为 `ambiguous`；临时禁言顺延且不计入重试次数，超过 `cs2_mute_defer_max_hours` 标记为 `expired`（而非误报 `dead`）；永久群不可达自动原子退订该群的战报与资讯订阅。
+- **文件缓存**：`cache/`（HTML 页面）与 `logos/`（队标与赛事图标）采用临时文件 + `os.replace` 原子落盘，并由每日 `cleanup-loop` 清理过期条目。
 
-### 7.2 JSON 和文件缓存
+## 8. 命令与 LLM 工具
 
-以下数据仍使用 JSON 或文件：
+### 8.1 命令体系
 
-- 赛事白名单。
-- 推送去重记录。
-- 资讯订阅和 GUID 去重。
-- 事件 logo URL 映射。
-- HTML 页面缓存。
-- logo 图片缓存。
+- 公开命令涵盖查询（`赛事` / `日程` / `赛程` / `战况` / `排名` / `交手` / `查询 选手|战队` / `对比` / `资讯` / `资讯状态`）、个人订阅（`订阅 战队|选手` / `退订 战队|选手` / `我的订阅` / `设置`）与群管理（`订阅` / `退订` / `模式` / `静音` / `晨报` / `资讯订阅` / `资讯退订`）。
+- 调试管理命令仅限调试群或超级管理员私聊：`状态`、`验证`、`测试 [比赛ID|URL|晨报]`、`重试投递 [批次ID]`、`刷新名录`、`刷新VRS`、`资讯检查`。
+- `/cs2 赛程` 使用实例级 `_inflight_schedules` 单飞合并并发请求，避免重复抓取与重复发送。
 
-新增持久化数据前，先判断是否必须进入 SQLite。需要事务、并发 lease 或逐项状态时
-应使用 SQLite；简单低频键值状态可以继续使用 JSON。
+### 8.2 LLM 工具
 
-## 8. 命令一览
+10 个 `@filter.llm_tool` 均接收 `**_kwargs` 兼容模型额外参数，复用 `QueryService` 与共享冷却，包在 60 秒超时保护内，仅在真实发送图片后计入 `cs2_llm_tool_max_image_calls`，失败时返回真实错误摘要。意图提示 `_matches_cs2_llm_intent()` 采用窄词边界正则，避免误命中日常词汇。
 
-公开命令：
+## 9. 抓取与流控设计（`core/scraper/`）
 
-| 命令 | 行为 |
-| --- | --- |
-| `/cs2` | 图片帮助卡 |
-| `/cs2 订阅` / `/cs2 退订` | 群级战报订阅，需群主、管理员或 AstrBot 管理员 |
-| `/cs2 订阅 战队 <名字>` | 个人战队订阅 |
-| `/cs2 订阅 选手 <名字>` | 个人选手订阅 |
-| `/cs2 退订 战队\|选手 <名字>` | 移除个人订阅 |
-| `/cs2 我的订阅` | 查看当前群内的个人订阅 |
-| `/cs2 赛事` | 未来三个月顶级赛事 |
-| `/cs2 日程` | 当前或下一个比赛日 |
-| `/cs2 战况 <战队>` | 按战队过滤日程结果 |
-| `/cs2 对比 <选手A> <选手B> [选手C]` | 2~3 名选手六维能力雷达图与 Rating / ADR / KAST 同屏对比 |
-| `/cs2 查询 选手 <名字>` | 选手近期 Rating/K/D、角色分和 Major 荣誉 |
-| `/cs2 查询 战队 <名字>` | 战队阵容、世界/VRS 排名和近期战绩 |
-| `/cs2 赛程 [赛事名]` | 进行中赛事的完整赛程 |
-| `/cs2 资讯` | 最新 HLTV RSS 资讯 |
-| `/cs2 资讯订阅` / `资讯退订` | RSS 自动推送订阅 |
-| `/cs2 资讯状态` | RSS 轮询和去重状态 |
+### 9.1 优先级与限流
 
-管理命令仅在调试群或超级管理员私聊中可用：
-
-| 命令 | 行为 |
-| --- | --- |
-| `/cs2 状态` | 运行状态、缓存、投递和失败来源 |
-| `/cs2 测试 [比赛ID或URL]` | 立即生成一张测试战报 |
-| `/cs2 重试投递 [比赛ID]` | 重放死信 |
-| `/cs2 刷新名录` | 强制刷新战队/选手名录 |
-| `/cs2 刷新VRS` | 强制刷新 Valve 排名 |
-| `/cs2 验证` | 启动可见 Chromium 和 noVNC，人工完成 Cloudflare 验证 |
-| `/cs2 资讯检查` | 立即检查并推送 RSS |
-
-命令冷却默认按群或私聊用户计算。LLM 工具调用通过事件 extra 跳过普通命令冷却，
-但受 `cs2_llm_tool_max_image_calls` 限制。
-
-## 9. LLM 工具
-
-注册的工具：
-
-| 工具 | 内部命令 |
-| --- | --- |
-| `query_cs2_events` | `赛事` |
-| `query_cs2_schedule` | `日程` |
-| `query_cs2_bracket` | `赛程 [event_name]` |
-| `query_cs2_news` | `资讯` |
-| `query_cs2_match_status` | `战况 [team]` |
-| `query_cs2_ranking` | `排名 [source]` |
-| `query_cs2_h2h` | `交手 <team1> vs <team2>` |
-| `query_cs2_player` | `选手 <player>` |
-| `query_cs2_player_compare` | `对比 <player1> vs <player2> [vs <player3>]` |
-| `query_cs2_team` | `战队 <team>` |
-
-工作方式：
-
-1. 工具调用 `_run_llm_tool_command()`。
-2. 该函数复用 `handle_cs2()`，并把结果直接发送到当前事件会话。
-3. 函数返回简短摘要给模型继续组织自然语言回复。
-4. 通过 `_CommandContext(stop_event=False)` 避免工具调用终止整个 LLM 事件链。
-
-`add_cs2_llm_tool_hint()` 在消息命中 CS2/HLTV 相关关键词时修改系统提示词，
-引导模型优先调用工具。
-
-## 10. 抓取与反爬
-
-### 10.1 通道选择
-
-- 默认优先使用 `curl_cffi.AsyncSession`，TLS 指纹与 UA 按 `cs2_browser_backend`
-  对齐（Camoufox 时用 Firefox 指纹，标准内核时用 Chrome 指纹）。
-- 遇到 Cloudflare 挑战、超时、错误内容类型或导入失败时回退到反检测浏览器：
-  `camoufox`（默认，C++ 级特征重写）、`nodriver`（CDP 直连）或 `playwright`（标准内核）。
-- 可按 `cs2_headful` 启动有头模式；Linux 无 DISPLAY 时，有头模式会尝试使用
-  `virtual`（Xvfb）显示而不是直接失败。
-- 浏览器栈复用同一个实例，通过三道机制回收：`cs2_browser_recycle_uses`
-  （默认 1 次即回收）、`cs2_browser_recycle_hours`（存活上限）与
-  `cs2_browser_idle_timeout`（空闲看门狗，默认 300 秒）。看门狗在最后一次
-  抓取/渲染结束后计时，超时即关闭 context、browser、playwright 与 Xvfb。
-- 过盾失败时不再删除已有的 `storage_state`（旧行为会清掉仍然有效的 cookies，
-  导致下一次重新挑战）；成功拿到新 `cf_clearance` 后会以临时文件 + `os.replace`
-  原子写回磁盘。
-- 代理统一走 `_browser_proxy()`：Playwright 只接受 `socks5://`，`socks5h://`
-  会在传给浏览器前归一化（域名仍由代理端解析），`curl_cffi` 侧保持原样。
-
-### 10.2 URL 安全
-
-抓取器只允许以下 HTTPS host：
-
-- 页面：`hltv.org`、`www.hltv.org`
-- 资源：`hltv.org`、`www.hltv.org`、`img-cdn.hltv.org`
-
-用户提供的比赛 URL 还会经过 `security.hltv_match_url()` 二次校验。
-
-### 10.3 优先级和节流
-
-`_FairPriorityGate` 的顺序为：
+`FairPriorityGate` 采用单事件循环无锁同步状态转换（取消安全，绝不死锁），优先级顺序为：
 
 ```text
-live > user > scan > warm
+live (rank 0) == user (rank 0) > scan (rank 1) > warm (rank 2)
 ```
 
-等待较久的低优先级任务会逐级老化，避免长期饥饿。`cs2_request_min_gap`
-控制逻辑抓取之间的最小间隔，默认 90 秒；稳定部署可按原项目建议提高到 120 秒。
-有直播时 `/matches` 至少每 5 分钟扫描一次，空闲时降到 10 分钟。赛事页预热默认
-30 分钟且每轮只刷 1 个，避免装饰性请求抢占直播赛果额度。
+- `live` 与 `user` 同处最高层，按 FIFO 公平放行；`user` 允许有限突发槽位且**不推进** `_next_grant_at`，保证连续用户查询不会饿死直播追踪。
+- `scan` 与 `warm` 每经过 `age_grants`（默认 4）次授予自动升级 1 级，避免后台任务永久饥饿。
+- `RpmLimiter` 以 60 秒滑动窗口全局强制执行 `cs2_rpm_limit`，与 `cs2_request_min_gap` 共同约束出站频率。
 
-Cloudflare 连续失败会触发 5、10、20、40、60 分钟指数退避。退避期间暂停
-`scan`、`warm` 和 logo 请求，但保留 `live`、`user` 与手动验证通道。
+### 9.2 传输层、安全与扩展钩子
 
-退避期间 `scan` 的抓取请求不会直接失败，而是用 `store.cache_get(url, float("inf"))`
-返回上一次成功的页面（注意 `max_age<=0` 在 `cache_get` 里表示“禁用缓存”，所以这里
-必须传 `inf`），同时 `_fail()` 会跳过失败计数与告警，避免把主动冷却误报成
-“连续 N 次抓取失败”。
+- **VRS 优先官方源**：`refresh_vrs()` 优先调用 `core/scraper/vrs_source.py` 从 `ValveSoftware/counterstrike_regional_standings` 拉取 VRS 快照，不可达时再回退 HLTV `/valve-ranking/teams`。
+- **标准传输与白名单**：`HttpClient` 使用标准 `aiohttp` 与域名隔离 `DomainCookieStore`，所有方法（含重定向后最终 URL）强制校验 Host 白名单（页面：`hltv.org` / `www.hltv.org`；资源附加 `img-cdn.hltv.org`），所有日志经过 `redact_proxy_url()` 脱敏。
+- **单飞与 SWR**：`Fetcher` 对同 URL 并发缓存未命中做 `_inflight` 单飞合并，支持 fresh TTL 与 stale-while-revalidate 后台刷新。
+- **防护识别与 `ChallengeHandler`**：`challenge.py` 提供精确的 `is_challenge_html()`、`is_error_html()` 与 `is_xml_ready()` 检测。默认 `DefaultChallengeHandler` 仅执行拦截识别、指数退避（`5/10/20/40/60` 分钟）与旧缓存降级，不包含自动化验证码绕过逻辑；需要对接自定义网络通道或交互验证的环境，可通过 `ChallengeHandler` 协议向 `Fetcher` 注入扩展实现。`/cs2 验证` 调用只读 `fetcher.check_health()` 汇报连通性与拦截状态。
 
-RSS 使用 `ETag` 和 `Last-Modified` 条件请求。HTTP 304 不下载、不解析正文，
-直接复用本地保存的上一份 XML。
+## 10. 独立沙箱卡片渲染（`core/rendering/`）
 
-### 10.4 页面缓存
+- **完全解耦**：`CardRenderer`（`core/rendering/engine.py`）拥有独立的 `_render_lock`、浏览器进程与空闲看门狗（`cs2_render_idle_timeout`，默认 60 秒），与抓取层零共享锁，抓取退避或慢请求永不阻塞卡片渲染。
+- **后端回退链**：无头 Chromium（Playwright）→ 无头 Camoufox → `strip_inline_fonts()` 剥离约 176KB 内联 base64 字体后的轻量 AstrBot `Star.html_render()` 远端 T2I（60 秒超时）。
+- **离线零 JS 沙箱**：渲染上下文强制 `java_script_enabled=False`、`offline=True`，并通过 `context.route("**/*", abort_non_local)` 拒绝一切 `http(s)://`、`file://`、`127.0.0.1`、`ws://` 与 `data:text/html` 子请求，仅放行 `about:blank` 与安全内联 `data:` 图片/字体/CSS。
+- **自动视口与真 LRU 缓存**：视口宽度按 `max(1080, min_width + 140)` 自动扩展（防止 1060px 榜单与 1200px 对阵图裁边）；`PngCache` 实行 32 条与 32 MiB 双上限真 LRU，计算缓存键前剥离易变页脚时间戳，并返回前校验 PNG 魔数头。
+- **统一主题与默认转义**：`theme.py` 提供共享 `BASE_CSS`、响应式 `cmd_row()` 与默认转义工具 `esc()` / `RawHtml`，所有 4 个卡片模块（`match_cards.py`、`schedule_cards.py`、`profile_cards.py`、`digest_cards.py`）复用统一组件。
 
-命令和后台任务会使用两类缓存：
+## 11. 新增配置约定
 
-- fresh TTL：命中后直接返回。
-- stale-while-revalidate：先返回旧副本，同时后台刷新。
+新增配置时必须保持以下位置 100% 同步：
 
-直播追踪会持续重抓比赛页并回写缓存，命令链可以利用这些缓存补齐进行中 BO3/BO5
-的当前大比分。
+1. `core/config.py`：字段、默认值、边界与校验器。
+2. `_conf_schema.json`：WebUI 类型、默认值、中文描述与提示（单测 `tests/test_config_and_schema.py` 自动校验两者严格一致）。
+3. 实际消费该配置的业务代码。
+4. 单元测试与文档（`README.md` / `DEVELOPMENT.md`）。
 
-### 10.5 人工 Cloudflare 验证
+## 12. 本地开发、测试与 CI
 
-`/cs2 验证` 仅在调试群或超级管理员私聊中开放。验证流程会：
-
-1. 复用现有 `Xvfb :99` 或按需启动它。
-2. 以有头模式启动 Chromium，并把窗口放在 `(0, 0)`。
-3. 临时启动 `x11vnc` 和 noVNC，输出可从本机建立 SSH 隧道的连接命令。
-4. 等待管理员在 HLTV 页面手动完成人机验证。
-5. 检测到 `cf_clearance` 或成功进入目标页面后，保存 Playwright `storage_state`。
-
-验证完成后浏览器上下文会复用保存的 cookies。后续自动抓取遇到失效时，再执行一次
-`/cs2 验证` 即可。Docker 镜像需要安装 `x11vnc`、`novnc` 和 `websockify`。
-
-## 11. 渲染约定
-
-渲染模块采用“纯 HTML 构造 + 外部渲染器”模式，渲染器由 `main.py` 注入：
-
-```text
-build_*_html() -> HTML 字符串 -> _html_render() -> PNG bytes
-                                    ├─ Fetcher.render_html()（本地，默认）
-                                    └─ Star.html_render()（远端 T2I，60 秒超时兜底）
-```
-
-本地渲染的约束：
-
-- 复用抓取层同一个浏览器实例，用独立 context，不新起内核进程。
-- 视口 `1080×900`、DPR `2.0`、`wait_until="load"` + 250ms 稳定等待、整体 45 秒超时。
-- 返回前校验 PNG 文件头；`render.py` 侧再校验一次，双重保证不会把错误页当图片。
-- 相同 HTML 命中 `_PNG_CACHE`（sha1(html) 为键）时直接返回，不再渲染。
-
-主要入口：
-
-- `render_map_card`
-- `render_match_start_card`
-- `render_events_card`
-- `render_schedule_card`
-- `render_event_schedule_card`
-- `render_news_card`
-- `render_help_card`
-
-图片资源优先转为 data URI，避免渲染时再次访问外部网络。
-
-## 12. 新增配置
-
-新增配置时至少修改：
-
-1. `config.py`：字段、默认值、范围和校验。
-2. `_conf_schema.json`：WebUI 描述、类型、默认值和提示。
-3. 使用该配置的业务代码。
-4. 相关测试。
-5. README 或本文档。
-
-不要只增加配置而不接入实际行为，否则用户会看到“已配置但无效果”的选项。
-
-## 13. 本地开发
-
-### 13.1 环境
+### 12.1 环境搭建
 
 ```bash
 python -m venv .venv
@@ -461,93 +252,74 @@ pip install -r requirements.txt -r requirements-dev.txt
 playwright install chromium
 ```
 
-### 13.2 测试和静态检查
+### 12.2 测试与静态检查
 
-> **⚠️ 测试约束（铁律）**：**禁止运行全量 pytest，明确指示只跑单个测试文件**。严禁盲目执行无参数的 `pytest` 或 `pytest tests/`，必须指定单个测试文件精准测试（可搭配 `-k` 进一步筛选）。
-> **⚠️ Git 提交约束（铁律）**：**未经用户的明确指示，绝不自行提交（git commit）和推送到 GitHub（git push）**。修改代码默认仅在工作区调试与测试，提交必须获得用户明确授权。
+仓库配置了 `.github/workflows/ci.yml`，在 `push` 与 `pull_request` 时于 Python `3.11` 与 `3.12` 环境自动执行 `ruff check .` 与 `pytest -q`。
+
+本地开发建议按改动模块定向运行单个测试文件实现毫秒级反馈，发版或提交 PR 前运行全量检查：
 
 ```bash
-# 推荐：针对改动的单个测试文件或单个用例精准执行
-python -m pytest tests/test_simulated_veto.py -k test_parse_match_filters_simulated_veto_maps
-python -m pytest tests/test_match_start_dispatch.py
+# 日常定向单测（推荐，快速反馈）
+python -m pytest tests/test_config_and_schema.py -q
+python -m pytest tests/test_parsers_matches_rss.py -k test_parse_match -q
 
-# 代码风格与静态检查
+# 提交前完整检查（与 CI 一致）
 ruff check .
+python -m pytest -q
 ```
 
-测试通过 `tests/conftest.py` 注入最小 AstrBot 桩，不会启动真实 NapCat 或 Playwright。
+测试通过 `tests/conftest.py` 注入最小 AstrBot 桩，并使用 `tests/fixtures/` 中已脱敏的 HLTV HTML fixture，不依赖真实 NapCat 或外网请求。覆盖范围包括：
 
-主要测试范围：
+- `test_config_and_schema.py`：配置边界、legacy 兼容、`_conf_schema.json` 严格对齐与 URL/时间安全校验。
+- `test_storage.py`：SQLite v1..v10 迁移、JSON 无损导入、单写并发安全、统一 Outbox 状态机与文件缓存。
+- `test_scraper_and_gate.py`：优先级门禁、防饿死、RPM 限流、挑战识别、重定向白名单、代理脱敏、单飞与 Valve VRS 解析。
+- `test_parsers_matches_rss.py`、`test_parsers_events_finale.py`、`test_parsers_profiles.py`：HLTV 赛事/赛程/对阵/收官/Major 赛段/档案/排名/RSS 解析契约。
+- `test_rendering.py`：沙箱离线隔离、自动视口、LRU 字节上限缓存、瘦身 T2I 兜底、XSS 转义与各类卡片生成。
+- `test_aliases_and_entities.py`：中文外号映射、排名仲裁、退订边界、青训分队与高歧义英文词隔离。
+- `test_delivery_and_news.py`、`test_tracker_and_finale.py`、`test_queries_runtime_adapter.py`：投递工人、RSS 服务、赛事追踪/收官、命令查询、运行时重载与 AstrBot 适配层。
 
-- HLTV fixture 解析。
-- SQLite 迁移、订阅和 outbox 状态机。
-- `curl_cffi` 回退、代理和内容校验。
-- 投递发送、mentions 和禁言顺延。
-- 配置边界和 URL 安全。
-- RSS 解析、实体匹配、条件请求和资讯 outbox 状态。
-- Cloudflare 退避、人工验证状态和 Playwright `storage_state`。
-- AstrBot 事件适配、渲染器注入（本地 / 远端 T2I）和 LLM 工具限制。
+### 12.3 在 AstrBot 中联调
 
-### 13.3 在 AstrBot 中调试
+1. 将插件目录放入 AstrBot 的 `data/plugins/` 并安装 `requirements.txt` 与对应浏览器内核（`playwright install chromium`，可选 `camoufox fetch`）。
+2. 在 WebUI 启用或重载插件，配置至少一个调试群或订阅群。
+3. 使用 `/cs2 状态`、`/cs2 验证` 与 `/cs2 测试 <比赛ID|晨报>` 验证抓取连通性、本地沙箱渲染与发送链路。
 
-1. 将整个插件目录放到 AstrBot 的 `data/plugins/`。
-2. 安装插件依赖并执行 `camoufox fetch`（默认内核）；标准内核再执行 `playwright install chromium`。
-3. 在 WebUI 中启用插件或点击“重载插件”。
-4. 配置至少一个订阅群或调试群。
-5. 使用 `/cs2 状态` 和 `/cs2 测试 <比赛ID>` 验证抓取、本地渲染和发送链路。
-6. 在 Docker/VPS 中遇到 Cloudflare 时，使用 `/cs2 验证` 完成一次人工验证并观察
-   后续抓取是否复用 `storage_state`。
+## 13. 常见修改入口
 
-真实端到端调试需要同时具备 AstrBot、NapCat 和可访问 HLTV 的网络环境；T2I 只在
-本地渲染失败时才会被用到。
-
-## 14. 常见修改入口
-
-| 需求 | 建议入口 |
+| 需求 | 入口模块 |
 | --- | --- |
-| 增加微信公众号类命令 | `handle_cs2()` 和帮助卡渲染 |
-| 增加新的 HLTV 页面解析 | `hltv.py` 和对应 fixture 测试 |
-| 增加新的卡片 | `render.py`，保持 `build_*_html` / `render_*` 命名 |
-| 增加持久化状态 | `store.py`，需要时提升 schema 并写迁移 |
-| 修改主动投递策略 | `delivery.py` 和 `store.py` 的投递状态机 |
-| 增加 LLM 工具 | `Cs2ResultsPlugin` 下的 `@filter.llm_tool` |
-| 修改 RSS 行为 | `news.py`、`news_entities.py` 和资讯卡渲染 |
-| 修改选手/战队详情 | `hltv.py`、`render.py` 和 `_handle_*_detail()` |
-| 修改抓取限流 | `fetcher.py` 的 `_FairPriorityGate` 和 `Fetcher` |
-| 修改 Cloudflare 验证 | `fetcher.py` 的 Playwright manager 和 `/cs2 验证` 入口 |
+| 新增或修改 `/cs2` 子命令 | `core/services/queries.py`、`core/adapters/astrbot.py`、`core/rendering/digest_cards.py` |
+| 扩展 HLTV 页面或 RSS 解析 | `core/parsers/*.py`、`core/domain/models.py` 与 `tests/fixtures/` |
+| 新增或调整卡片样式 | `core/rendering/theme.py` 与 `core/rendering/*_cards.py` |
+| 调整渲染引擎或沙箱策略 | `core/rendering/engine.py` |
+| 新增持久化状态或表结构 | `core/storage/db.py`（提升 schema 版本并写迁移）及对应 repository |
+| 修改主动投递与重试策略 | `core/services/delivery.py`、`core/storage/outbox.py` |
+| 修改直播追踪、晨报或收官逻辑 | `core/services/tracker.py`、`core/services/finale_service.py` |
+| 调整中文外号或 RSS 实体匹配 | `core/services/aliases.py`、`core/services/entities.py` |
+| 新增或调整 LLM 工具 | `core/adapters/astrbot.py` 中的 `@filter.llm_tool` 方法 |
+| 调整抓取流控、VRS 源或防护扩展 | `core/scraper/{gate,http_client,challenge,vrs_source,fetcher}.py` |
 
-## 15. 当前已知缺口
+## 14. 当前已知边界
 
-这些缺口已经存在，不应被错误地认为功能已经完整接入：
+v1.8 阶段遗留的未接入配置项、废弃浏览器后端、模块级全局状态、`cs2_rpm_limit` 未实现以及渲染/抓取共享看门狗问题已在 v2.0.0 全部清理或解决。当前仍存在以下边界：
 
-- `cs2_rpm_limit` 尚未实现真正的每分钟请求计数限制。当前限流依赖请求最小间隔和
-  优先级队列。
-- `cs2_tpm_limit` 是预留配置，当前查询链不调用 LLM。
-- `cs2_sub_start_window_min`、`cs2_sub_lineup_resolve_cap` 和
-  `cs2_sub_player_team_refresh_hours` 目前没有业务代码读取。
-- `/cs2 战况 <战队>` 只过滤日程数据，受顶级赛事白名单和结果回看窗口限制，不等价于
-  查询任意战队的完整历史比赛。
-- `main.py` 仍保留大量模块级全局状态，适合现有单体插件运行方式，但不利于隔离测试和
-  多实例运行。
-- 测试以单元和适配层为主，尚未覆盖真实 AstrBot + NapCat + 浏览器渲染 + HLTV 的端到端链路。
-- 本地渲染复用抓取浏览器，因此“空闲看门狗”日志仍打印配置值（默认 300 秒），
-  而渲染完成后的实际回收宽限期是 60 秒，两者文案尚未统一。
+- `/cs2 战况 <战队>` 基于关注赛事日程与近期赛果窗口过滤，不等价于查询任意战队的全历史赛绩（全历史交手请用 `/cs2 交手`，近期赛果与阵容请用 `/cs2 查询 战队`）。
+- 自动化测试覆盖核心逻辑与 AstrBot 适配桩，真实 AstrBot + NapCat + 在线 HLTV 端到端链路仍需实机联调验证。
+- 默认 `core/scraper/` 仅提供合规请求、限流退避与只读探测；在云主机 IP 遭遇严格 Cloudflare 拦截时，需配合高质量代理网络或自行实现 `ChallengeHandler` 扩展。
 
-## 16. 发布检查
+## 15. 发布打包检查
 
 发布前至少完成：
 
-1. 更新 `metadata.yaml` 版本号。
-2. 更新 README 中的功能、命令和配置说明。
-3. 运行 `python -m pytest`。
-4. 运行 `ruff check .`。
-5. 在真实 AstrBot 中执行一次重载、命令查询、主动推送和资讯推送。
-6. 确认发布包没有包含运行时 `data/`、`__pycache__/`、`.pytest_cache/` 或本地密钥。
-7. 检查 release 脚本和 README 预览图路径。
+1. 核对 `metadata.yaml` 版本号与 `.astrbot-plugin/i18n/{zh-CN,en-US}.json` 描述一致。
+2. 运行 `ruff check .` 与 `python -m pytest -q` 全量通过。
+3. 执行 `scripts/build_release.ps1` 生成发布包，确认压缩包包含 `main.py`、`core/`、`metadata.yaml`、`requirements.txt`、`_conf_schema.json`、`assets/fonts/HankenGrotesk-Variable.ttf`、`.astrbot-plugin/i18n/`，且不含 `tests/`、`.github/`、`scripts/`、`assets/fonts/local/`、`requirements-dev.txt`、`pyproject.toml`、`data/`、`__pycache__` 或任何内部文档。
+4. 在真实 AstrBot 环境中验证插件重载、命令查询、本地渲染与主动推送。
 
-## 17. 参考
+## 16. 参考
 
 - AstrBot 插件开发指南：<https://docs.astrbot.app/dev/star/plugin-new.html>
 - AstrBot 项目：<https://github.com/AstrBotDevs/AstrBot>
+- Valve 官方 CS2 VRS 仓库：<https://github.com/ValveSoftware/counterstrike_regional_standings>
 - 原始 CS2 Event Bot：<https://github.com/canxiaocai/cs2-event-bot>
 - 本插件仓库：<https://github.com/Almighty-ap/astrbot_plugin_cs2_results>

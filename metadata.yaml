@@ -1,9 +1,9 @@
 name: cs2_results
 display_name: "CS2 战报推送"
 author: "Almighty"
-desc: "HLTV CS2 赛事战报、RSS 资讯与 LLM 工具查询:支持赛程、选手/战队详情、订阅、比分和卡片渲染"
-short_desc: "HLTV CS2 赛事战报、选手/战队详情与 RSS 资讯订阅"
-version: "1.8.7"
+desc: "HLTV CS2 赛事战报、赛程对阵、排名对比、RSS 资讯与 LLM 工具查询：支持逐图/开赛/收官/Major 赛段推送、中文外号订阅、多选手六维雷达对比与独立本地卡片渲染"
+short_desc: "HLTV CS2 赛事战报、赛程排名、选手对比与 RSS 资讯订阅"
+version: "2.0.0"
 astrbot_version: ">=4.25.3,<5"
 support_platforms:
   - aiocqhttp

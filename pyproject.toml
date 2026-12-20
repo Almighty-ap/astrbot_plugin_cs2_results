@@ -1,17 +1,24 @@
 [tool.pytest.ini_options]
 minversion = "8.0"
+pythonpath = ["."]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-addopts = ["-ra", "--strict-config", "--strict-markers"]
+addopts = ["-ra", "--strict-markers"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.ruff]
 target-version = "py311"
 line-length = 100
-extend-exclude = [".venv", "data", "__pycache__"]
+src = [".", "core", "tests"]
+extend-exclude = [".venv", "data", "__pycache__", ".pytest_cache", ".pytest-tmp", ".ruff_cache"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "B", "ASYNC", "RUF"]
 ignore = ["RUF001", "RUF002", "RUF003", "RUF100"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["core"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["B008"]
