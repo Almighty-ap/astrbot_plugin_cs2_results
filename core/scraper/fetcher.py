@@ -39,6 +39,7 @@ from .http_client import (
     ConditionalTextResult,
     HttpClient,
     require_allowed_url,
+    resolve_proxy,
 )
 from .vrs_source import fetch_valve_vrs, fetch_valve_vrs_snapshot
 
@@ -679,6 +680,46 @@ class Fetcher:
         )
         return result.text
 
+    async def _fetch_bytes_via_curl_cffi(self, url: str, *, accept: str) -> bytes | None:
+        """Fallback asset download via curl_cffi (browser TLS fingerprint).
+
+        HLTV's img-cdn (imgix) rejects aiohttp's TLS fingerprint with 403 `sig_invalid`
+        even for a freshly signed RSS image URL.  The old v1.8 curl_cffi path works.
+        """
+        if not bool(getattr(self.cfg, "cs2_use_curl_cffi", True)):
+            return None
+        try:
+            from curl_cffi.requests import AsyncSession
+        except ImportError:
+            return None
+        timeout = max(5.0, min(float(getattr(self.cfg, "cs2_nav_timeout", 45000)) / 1000.0, 120.0))
+        kwargs: dict[str, Any] = {"impersonate": "chrome", "timeout": timeout}
+        proxy = resolve_proxy(self.cfg)
+        if proxy:
+            kwargs["proxy"] = proxy
+        try:
+            async with AsyncSession(**kwargs) as session:
+                resp = await session.get(
+                    url,
+                    headers={"Accept": accept, "Referer": "https://www.hltv.org/"},
+                )
+                content_type = str(resp.headers.get("content-type") or "").lower()
+                body = resp.content
+                if resp.status_code >= 400 or not body or not content_type.startswith("image/"):
+                    _logger.debug(
+                        "[cs2.scraper] curl_cffi 图片回退失败 %s: HTTP %s %s",
+                        redact_proxy_url(url),
+                        resp.status_code,
+                        content_type,
+                    )
+                    return None
+                return bytes(body)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _logger.debug("[cs2.scraper] curl_cffi 图片回退异常: %s", exc)
+            return None
+
     async def fetch_bytes(
         self,
         url: str,
@@ -716,6 +757,13 @@ class Fetcher:
                     redact_proxy_url(url),
                     redact_proxy_url(str(exc)),
                 )
+                fallback = await self._fetch_bytes_via_curl_cffi(url, accept=accept)
+                if fallback:
+                    _logger.info(
+                        "[cs2.scraper] curl_cffi 图片回退下载成功: %s",
+                        redact_proxy_url(url),
+                    )
+                    return fallback
                 return None
 
     async def get_logos(
