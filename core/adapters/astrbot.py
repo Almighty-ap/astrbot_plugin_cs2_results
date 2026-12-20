@@ -861,6 +861,7 @@ class Cs2ResultsPlugin(Star):
             return "CS2 插件尚未初始化或配置无效，请检查插件配置。"
         if not runtime.cfg.cs2_llm_tools_enabled:
             return "CS2 查询工具当前已关闭。"
+        logger.info("[cs2.llm] 工具调用进入: %s", raw)
 
         max_calls = int(runtime.cfg.cs2_llm_tool_max_image_calls)
         if self._get_llm_image_count(event) >= max_calls:
@@ -1118,9 +1119,14 @@ class Cs2ResultsPlugin(Star):
             return
         if not self._matches_cs2_llm_intent(getattr(event, "message_str", "") or ""):
             return
+        logger.info(
+            "[cs2.llm] 已注入 CS2 工具意图提示: %r",
+            (getattr(event, "message_str", "") or "")[:80],
+        )
         req.system_prompt = (getattr(req, "system_prompt", "") or "") + (
-            "\n用户在询问 CS2/HLTV 赛事、战况、赛程、排名、交手历史、选手详情、选手对比、战队阵容或资讯。"
-            "请优先调用 query_cs2_* 工具获取实时数据，不要凭记忆回答。"
+            "\n用户本轮在询问 CS2/HLTV 赛事、战况、赛程、排名、交手历史、选手详情、选手对比、战队阵容或资讯。"
+            "必须调用 query_cs2_* 工具（如 query_cs2_match_status、query_cs2_team）查询实时数据，"
+            "不要调用 web_search 或凭记忆回答。"
         )
 
     # ————————————————————————— Slash Command Entry —————————————————————————

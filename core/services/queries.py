@@ -1378,10 +1378,14 @@ class QueryService:
         tree: Any,
         wl: set[str],
         excl: set[str],
+        *,
+        require_whitelist: bool = True,
     ) -> list[ScheduledMatch]:
         rows: list[ScheduledMatch] = []
         for lm in matches_parser.parse_live_matches(tree):
-            if not (lm.event_id and lm.event_id in wl and lm.event_id not in excl):
+            if not (lm.event_id and lm.event_id not in excl):
+                continue
+            if require_whitelist and lm.event_id not in wl:
                 continue
             sm = ScheduledMatch(
                 match_id=lm.match_id,
@@ -1413,8 +1417,14 @@ class QueryService:
         start_ms: float,
         wl_view: dict[str, dict[str, Any]],
         excl: set[str],
+        *,
+        require_whitelist: bool = True,
     ) -> list[ScheduledMatch]:
-        """Parse finished ``/results`` rows for whitelisted events, strictly respecting ``excl``."""
+        """Parse finished ``/results`` rows for whitelisted events, strictly respecting ``excl``.
+
+        ``require_whitelist=False`` is used for a team-filtered 战况 query: a team's
+        matches in non-top-tier events (e.g. ZOWIE eXTREMESLAND) must still show up.
+        """
         out: list[ScheduledMatch] = []
         try:
             finished_items = matches_parser.parse_results(rhtml)
@@ -1428,11 +1438,14 @@ class QueryService:
             if rm.event_id and rm.event_id in excl:
                 continue
             eid = _wl_id_for_result(rm.event_id, rm.url, rm.event_name, wl_view)
-            if not eid or eid in excl:
+            if require_whitelist:
+                if not eid or eid in excl:
+                    continue
+            elif eid and eid in excl:
                 continue
             sched = rm.to_scheduled()
             if not sched.event_id:
-                sched.event_id = eid
+                sched.event_id = eid or (rm.event_id or "")
             out.append(sched)
         return out
 
@@ -1494,9 +1507,15 @@ class QueryService:
             ups = [
                 m
                 for m in matches_parser.parse_upcoming_matches(mtree)
-                if m.event_id and m.event_id in wl and m.event_id not in excl and m.team1 and m.team2
+                if m.event_id
+                and (team_filter or m.event_id in wl)
+                and m.event_id not in excl
+                and m.team1
+                and m.team2
             ]
-            lives = self._live_schedule_rows(mtree, wl, excl)
+            lives = self._live_schedule_rows(
+                mtree, wl, excl, require_whitelist=not team_filter
+            )
         except ParseError as exc:
             logger.warning("[cs2.queries] 解析 /matches 失败: %s", exc)
             return CommandResult.error(
@@ -1519,7 +1538,9 @@ class QueryService:
 
         if rhtml:
             lookback = now_ms - (self.cfg.cs2_recap_max_age_hours + 24) * 3600_000
-            fins = self._finished_schedule_rows(rhtml, lookback, wl_view, excl)
+            fins = self._finished_schedule_rows(
+                rhtml, lookback, wl_view, excl, require_whitelist=not team_filter
+            )
 
         if team_filter:
             ups = [
