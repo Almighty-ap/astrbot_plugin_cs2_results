@@ -45,6 +45,7 @@ _MD_STYLE_RE = re.compile(r"[*_`]+")
 _COACH_SUFFIX_RE = re.compile(r"\s*\(\s*coach\s*:[^)]*\)\s*", re.IGNORECASE)
 _INT_RE = re.compile(r"-?\d[\d,]*")
 _DATE_YMD_RE = re.compile(r"(20\d{2})[_-](\d{2})[_-](\d{2})")
+_YEAR_DIR_RE = re.compile(r"^20\d{2}$")
 _REGION_MAP: dict[str, str] = {
     "europe": "EU",
     "eu": "EU",
@@ -148,8 +149,9 @@ def parse_valve_vrs_markdown(
         if not cells:
             continue
 
-        # Separator row like `| :--- | :---: |`
-        if all(re.fullmatch(r":?-{2,}:?", c.replace(" ", "")) for c in cells if c):
+        # Separator row like `| :- | -: |` or `| :--- | :---: |`
+        non_empty_cells = [c.replace(" ", "") for c in cells if c.strip()]
+        if non_empty_cells and all(re.fullmatch(r":?-+?:?", c) for c in non_empty_cells):
             if header_cols is not None:
                 in_table = True
             continue
@@ -366,6 +368,26 @@ async def _github_get_text(
     return 0, ""
 
 
+def _pick_latest_year_dirs(listing: Any) -> list[tuple[str, str]]:
+    """Return ``(year_name, api_url)`` pairs sorted descending (e.g. ``2026``, ``2025``)."""
+    if not isinstance(listing, list):
+        return []
+    dirs: list[tuple[str, str]] = []
+    for item in listing:
+        if not isinstance(item, dict) or item.get("type") != "dir":
+            continue
+        name = str(item.get("name") or "").strip()
+        if not _YEAR_DIR_RE.fullmatch(name):
+            continue
+        api_url = str(item.get("url") or "").strip()
+        if not api_url:
+            api_url = f"{VALVE_VRS_LIVE_API_URL}/{name}"
+        if is_allowed_url(api_url, GITHUB_ALLOWED_HOSTS):
+            dirs.append((name, api_url))
+    dirs.sort(key=lambda pair: pair[0], reverse=True)
+    return dirs
+
+
 def _pick_latest_global_file(listing: Any) -> tuple[str, str] | None:
     """Choose the newest global standings file from a GitHub directory listing."""
     if not isinstance(listing, list):
@@ -465,7 +487,8 @@ async def fetch_valve_vrs_snapshot(
             if entries:
                 return entries, extract_snapshot_date(text[:500])
 
-        # 2. Discovery path: query `live/` directory for newest `standings_global_YYYY_MM_DD.*`.
+        # 2. Discovery path: query `live/` directory for either direct files OR year subdirs
+        # (`live/2026/standings_global_2026_12_07.md`).
         api_status, api_text = await _github_get_text(
             active_session,
             VALVE_VRS_LIVE_API_URL,
@@ -481,6 +504,25 @@ async def fetch_valve_vrs_snapshot(
         except json.JSONDecodeError:
             return None
         picked = _pick_latest_global_file(listing)
+        if picked is None:
+            for _year_name, year_api_url in _pick_latest_year_dirs(listing)[:2]:
+                yr_status, yr_text = await _github_get_text(
+                    active_session,
+                    year_api_url,
+                    accept="application/vnd.github+json",
+                    request_timeout=timeout_s,
+                    http_proxy=http_proxy,
+                    proxy_auth=proxy_auth,
+                )
+                if yr_status != 200 or not yr_text:
+                    continue
+                try:
+                    yr_listing = json.loads(yr_text)
+                except json.JSONDecodeError:
+                    continue
+                picked = _pick_latest_global_file(yr_listing)
+                if picked is not None:
+                    break
         if picked is None:
             return None
         filename, download_url = picked

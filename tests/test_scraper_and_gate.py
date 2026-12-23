@@ -31,6 +31,7 @@ from core.scraper import (
     PageCacheProtocol,
     RpmLimiter,
     extract_snapshot_date,
+    fetch_valve_vrs_snapshot,
     is_allowed_url,
     is_challenge_html,
     is_error_html,
@@ -39,6 +40,10 @@ from core.scraper import (
     parse_valve_vrs_json,
     parse_valve_vrs_markdown,
     split_http_proxy,
+)
+from core.scraper.vrs_source import (
+    VALVE_VRS_LIVE_API_URL,
+    VALVE_VRS_RAW_URL,
 )
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -86,6 +91,9 @@ class _FakeResponse:
 
     async def read(self) -> bytes:
         return self._body
+
+    async def text(self, errors: str = "replace") -> str:
+        return self._body.decode("utf-8", errors=errors)
 
     async def __aenter__(self) -> _FakeResponse:
         return self
@@ -558,6 +566,80 @@ def test_vrs_source_markdown_csv_json_parsers() -> None:
     assert json_rows[0].name == "FaZe" and json_rows[0].region == "AM"
     assert json_rows[0].team_id == "6667"
     assert json_rows[0].source == "valve_github"
+
+    # Real Valve GitHub single-dash `| :- | -: |` separator format & trailing link column.
+    valve_md = (
+        "### Standings as of 2026_12_07<br />\n"
+        "<br />\n\n"
+        "| Standing | Points | Team Name | Roster |  |\n"
+        "| :- | -: | :- | :- | :- |\n"
+        "| 1 | 1959 | MOUZ | PR, Spinx, torzsi, xelex, xertioN | [details](details/0001.md) |\n"
+        "| 2 | 1938 | FURIA | FalleN, KSCERATO, molodoy, YEKINDAR, yuurih | [details](details/0002.md) |\n"
+    )
+    valve_rows = parse_valve_vrs_markdown(valve_md)
+    assert len(valve_rows) == 2
+    assert valve_rows[0].rank == 1 and valve_rows[0].points == 1959 and valve_rows[0].name == "MOUZ"
+    assert [n for _, n in valve_rows[0].players] == ["PR", "Spinx", "torzsi", "xelex", "xertioN"]
+    assert valve_rows[1].rank == 2 and valve_rows[1].name == "FURIA"
+    assert extract_snapshot_date(valve_md[:100]) == "2026-12-07"
+
+
+def test_vrs_source_discovers_year_subdirectory_snapshot() -> None:
+    async def _run() -> None:
+        raw_2026_url = (
+            "https://raw.githubusercontent.com/ValveSoftware/"
+            "counter-strike_regional_standings/main/live/2026/standings_global_2026_12_07.md"
+        )
+        year_api_url = f"{VALVE_VRS_LIVE_API_URL}/2026"
+        valve_md = (
+            "### Standings as of 2026_12_07<br />\n\n"
+            "| Standing | Points | Team Name | Roster |  |\n"
+            "| :- | -: | :- | :- | :- |\n"
+            "| 1 | 1959 | MOUZ | PR, Spinx, torzsi, xelex, xertioN | [details](d.md) |\n"
+        )
+        live_listing = json.dumps(
+            [
+                {"name": "2025", "type": "dir", "url": f"{VALVE_VRS_LIVE_API_URL}/2025"},
+                {"name": "2026", "type": "dir", "url": year_api_url},
+            ]
+        ).encode("utf-8")
+        year_listing = json.dumps(
+            [
+                {
+                    "name": "standings_global_2026_11_02.md",
+                    "type": "file",
+                    "download_url": raw_2026_url.replace("12_07", "11_02"),
+                },
+                {
+                    "name": "standings_global_2026_12_07.md",
+                    "type": "file",
+                    "download_url": raw_2026_url,
+                },
+            ]
+        ).encode("utf-8")
+
+        def _handler(url: str, kwargs: dict[str, Any]) -> _FakeResponse:
+            if url == VALVE_VRS_RAW_URL:
+                return _FakeResponse(url, 404, {}, b"404: Not Found")
+            if url == VALVE_VRS_LIVE_API_URL:
+                return _FakeResponse(url, 200, {"Content-Type": "application/json"}, live_listing)
+            if url == year_api_url:
+                return _FakeResponse(url, 200, {"Content-Type": "application/json"}, year_listing)
+            if url == raw_2026_url:
+                return _FakeResponse(
+                    url, 200, {"Content-Type": "text/plain"}, valve_md.encode("utf-8")
+                )
+            raise AssertionError(f"unexpected URL {url}")
+
+        session = _FakeSession(_handler)
+        snap = await fetch_valve_vrs_snapshot(session=session)
+        assert snap is not None
+        entries, date_str = snap
+        assert date_str == "2026-12-07"
+        assert len(entries) == 1
+        assert entries[0].name == "MOUZ" and entries[0].points == 1959
+
+    asyncio.run(_run())
 
 
 # ————————————————————————— Fetcher Facade —————————————————————————

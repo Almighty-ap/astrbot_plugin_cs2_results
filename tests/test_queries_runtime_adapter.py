@@ -143,6 +143,68 @@ def test_thin_main_entry_and_no_legacy_root_modules() -> None:
         assert not (repo_root / obsolete).exists(), f"Legacy monolith still exists: {obsolete}"
 
 
+def test_adopt_adapter_handlers_rehomes_star_map_handlers_and_llm_tools() -> None:
+    """Regression: AstrBot star_manager binds handlers by ``data.plugins.<dir>.main``."""
+    import types
+
+    old_mod = "core.adapters.astrbot"
+    target_mod = "data.plugins.cs2_results.main"
+
+    def fake_handler() -> None:
+        return None
+
+    def fake_tool_handler() -> None:
+        return None
+
+    fake_handler.__module__ = old_mod
+    fake_tool_handler.__module__ = old_mod
+
+    star_meta = SimpleNamespace(module_path=old_mod)
+    star_map: dict[str, Any] = {old_mod: star_meta}
+    handler_entry = SimpleNamespace(handler_module_path=old_mod, handler=fake_handler)
+    unrelated_entry = SimpleNamespace(handler_module_path="other.plugin", handler=lambda: None)
+    tool_entry = SimpleNamespace(handler_module_path=old_mod, handler=fake_tool_handler)
+    star_handlers_registry = [handler_entry, unrelated_entry]
+    llm_tools = SimpleNamespace(func_list=[tool_entry])
+
+    fake_star = types.ModuleType("astrbot.core.star.star")
+    fake_star.star_map = star_map  # type: ignore[attr-defined]
+    fake_star_handler = types.ModuleType("astrbot.core.star.star_handler")
+    fake_star_handler.star_handlers_registry = star_handlers_registry  # type: ignore[attr-defined]
+    fake_provider_reg = types.ModuleType("astrbot.core.provider.register")
+    fake_provider_reg.llm_tools = llm_tools  # type: ignore[attr-defined]
+
+    injected = {
+        "astrbot.core.star": types.ModuleType("astrbot.core.star"),
+        "astrbot.core.star.star": fake_star,
+        "astrbot.core.star.star_handler": fake_star_handler,
+        "astrbot.core.provider": types.ModuleType("astrbot.core.provider"),
+        "astrbot.core.provider.register": fake_provider_reg,
+    }
+    saved = {k: sys.modules.get(k) for k in injected}
+    saved_main_name = main.__name__
+    try:
+        sys.modules.update(injected)
+        main.__name__ = target_mod
+        main._adopt_adapter_handlers()
+
+        assert old_mod not in star_map
+        assert star_map[target_mod] is star_meta
+        assert star_meta.module_path == target_mod
+        assert handler_entry.handler_module_path == target_mod
+        assert fake_handler.__module__ == target_mod
+        assert unrelated_entry.handler_module_path == "other.plugin"
+        assert tool_entry.handler_module_path == target_mod
+        assert fake_tool_handler.__module__ == target_mod
+    finally:
+        main.__name__ = saved_main_name
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+
 # ———————————————————— 2. Single-Flight _inflight_schedules ————————————————————
 
 

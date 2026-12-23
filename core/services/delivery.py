@@ -90,7 +90,19 @@ _TEMPORARY_GROUP_EN_RE = re.compile(
 )
 
 # Platform / runtime session temporarily disconnected (defer without burning attempts).
+_DISCONNECTED_TYPE_NAMES = frozenset(
+    {
+        "apinotavailable",
+        "networkerror",
+        "websocketclosederror",
+        "connectionclosed",
+        "connectionclosederror",
+        "connectionclosedok",
+    }
+)
 _DISCONNECTED_MARKERS = (
+    "apinotavailable",
+    "api not available",
     "could not find the target platform session",
     "target platform session",
     "platform session unavailable",
@@ -101,6 +113,8 @@ _DISCONNECTED_MARKERS = (
     "bot offline",
     "bot is offline",
     "adapter not connected",
+    "websocket is not connected",
+    "websocket connection is closed",
     "平台未连接",
     "机器人离线",
 )
@@ -203,6 +217,21 @@ def _is_pre_send_connection_error(exc: BaseException, lower_text: str) -> bool:
     return False
 
 
+def _is_disconnected_error(exc: BaseException, text: str, lower: str) -> bool:
+    """Return True when ``exc`` indicates a temporarily unavailable IM/WebSocket adapter."""
+    mro_names = {cls.__name__.lower() for cls in type(exc).__mro__}
+    if mro_names & _DISCONNECTED_TYPE_NAMES:
+        return True
+    if any(marker in lower or marker in text for marker in _DISCONNECTED_MARKERS):
+        return True
+    cause = exc.__cause__
+    if cause is not None and cause is not exc:
+        cause_mro = {cls.__name__.lower() for cls in type(cause).__mro__}
+        if cause_mro & _DISCONNECTED_TYPE_NAMES:
+            return True
+    return False
+
+
 def classify_send_failure(exc: BaseException) -> SendFailureKind:
     """Classify a delivery failure into retry/defer/unsubscribe/at-most-once policy.
 
@@ -235,7 +264,7 @@ def classify_send_failure(exc: BaseException) -> SendFailureKind:
     if match and int(match.group(1)) in _NT_GROUP_BLOCK_RESULTS:
         return "temporary_group"
 
-    if any(marker in lower or marker in text for marker in _DISCONNECTED_MARKERS):
+    if _is_disconnected_error(exc, text, lower):
         return "disconnected"
 
     if _is_pre_send_connection_error(exc, lower):
@@ -768,6 +797,26 @@ class DeliveryWorker:
                     continue
 
                 if failure_kind == "disconnected":
+                    now_ts = time.time()
+                    max_disc_age = max(
+                        float(self._cfg.cs2_mute_defer_max_hours) * 3600.0,
+                        12.0 * 3600.0,
+                    )
+                    if now_ts - delivery.created_at > max_disc_age:
+                        logger.warning(
+                            "[cs2.delivery] 平台断连超过 %g 小时，过期放弃旧投递防恢复刷屏: %s -> %s",
+                            max_disc_age / 3600.0,
+                            bk,
+                            send_umo,
+                        )
+                        await self._storage.outbox.mark_expired(
+                            bk,
+                            delivery.target_umo,
+                            f"platform disconnected for > {max_disc_age / 3600.0:g} hours: {err_text}"[:1000],
+                            worker_id=self._worker_id,
+                        )
+                        expired += 1
+                        continue
                     logger.warning(
                         "[cs2.delivery] 平台会话暂不可用，顺延投递不消耗重试次数: %s -> %s (%s)",
                         bk,
@@ -777,7 +826,7 @@ class DeliveryWorker:
                     await self._storage.outbox.defer(
                         bk,
                         delivery.target_umo,
-                        time.time() + float(self._cfg.cs2_delivery_retry_base_seconds),
+                        now_ts + max(60.0, float(self._cfg.cs2_delivery_retry_base_seconds)),
                         f"platform disconnected: {err_text}"[:1000],
                         worker_id=self._worker_id,
                     )

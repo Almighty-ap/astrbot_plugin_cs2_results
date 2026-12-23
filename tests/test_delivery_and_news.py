@@ -41,6 +41,7 @@ class _ProviderTypeEnum(enum.Enum):
 
 
 _ClientConnectorError = type("ClientConnectorError", (Exception,), {})
+_ApiNotAvailable = type("ApiNotAvailable", (Exception,), {})
 
 
 class _FakeRenderer:
@@ -195,6 +196,9 @@ def test_classify_send_failure_boundaries_and_error_kinds() -> None:
     for disc in (
         RuntimeError("AstrBot could not find the target platform session"),
         RuntimeError("runtime disconnected"),
+        _ApiNotAvailable(),  # aiocqhttp.exceptions.ApiNotAvailable with empty message
+        RuntimeError("ApiNotAvailable"),
+        RuntimeError("WebSocket is not connected"),
     ):
         assert classify_send_failure(disc) == "disconnected"
 
@@ -442,9 +446,9 @@ def test_delivery_disconnected_defers_without_burning_attempts(tmp_path: Path) -
                 )
             )
 
-            # Case 3: runtime disconnected exception.
+            # Case 3: runtime disconnected exception & aiocqhttp ApiNotAvailable().
             async def send_disc(*args: Any) -> bool:
-                raise RuntimeError("runtime disconnected")
+                raise _ApiNotAvailable()
 
             w_disc = DeliveryWorker(cfg, storage, send_disc, alert_fn=alerts.append)
             r_disc = await w_disc.run_once()
@@ -454,6 +458,20 @@ def test_delivery_disconnected_defers_without_burning_attempts(tmp_path: Path) -
             assert row is not None
             assert row.attempts == 0
             assert row.status == "retry"
+
+            # Case 4: Prolonged disconnect (>12h) expires stale delivery instead of infinite retry/spam.
+            old_ts = time.time() - 13 * 3600.0
+            await storage.db.write(
+                lambda conn: conn.execute(
+                    "UPDATE outbox_deliveries SET created_at = ?, next_retry_at = ? "
+                    "WHERE batch_key = ?",
+                    (old_ts, time.time() - 1.0, bk),
+                )
+            )
+            r_exp = await w_disc.run_once()
+            assert r_exp.expired == 1 and r_exp.dead == 0 and not alerts
+            row_exp = await storage.outbox.get_delivery(bk, group_target_umo(3201))
+            assert row_exp is not None and row_exp.status == "expired"
 
     asyncio.run(_run())
 
