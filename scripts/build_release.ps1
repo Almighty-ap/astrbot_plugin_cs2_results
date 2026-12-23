@@ -18,12 +18,22 @@ if (-not $Version) {
 $zip = Join-Path $parent "$pluginName`_v$Version.zip"
 $excludes = @(
     "$pluginName/.git",
+    "$pluginName/.github",
     "$pluginName/.venv",
     "$pluginName/__pycache__",
+    "*/__pycache__",
+    "*.pyc",
+    "*.pyo",
     "$pluginName/.pytest_cache",
     "$pluginName/.pytest-tmp",
     "$pluginName/.ruff_cache",
     "$pluginName/data",
+    "$pluginName/assets/fonts/local",
+    "$pluginName/scripts",
+    "$pluginName/tests",
+    "$pluginName/tests/__pycache__",
+    "$pluginName/requirements-dev.txt",
+    "$pluginName/pyproject.toml",
     "$pluginName/DEVELOPMENT.md",
     "$pluginName/AGENTS.md",
     "$pluginName/agent.md",
@@ -34,8 +44,7 @@ $excludes = @(
     "$pluginName/docs/images/preview2.png",
     "$pluginName/docs/images/preview3.png",
     "$pluginName/docs/images/preview4.png",
-    "$pluginName/docs/images/preview6.png",
-    "$pluginName/tests/__pycache__"
+    "$pluginName/docs/images/preview6.png"
 )
 
 Push-Location $parent

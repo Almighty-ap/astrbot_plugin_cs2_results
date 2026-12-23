@@ -33,56 +33,50 @@
     "description": "两次抓取之间的最小间隔(秒)",
     "type": "float",
     "default": 90,
-    "hint": "0~3600 秒;原项目建议 120,先用 90 兼顾赛果时效,稳定后可提高"
+    "hint": "0~3600 秒;原项目建议 120,默认 90 兼顾赛果时效,稳定后可提高"
   },
   "cs2_rpm_limit": {
     "description": "出站请求每分钟硬上限",
     "type": "int",
     "default": 60,
-    "hint": "1~600;用于防止异常并发触发 429。默认 60 RPM"
-  },
-  "cs2_tpm_limit": {
-    "description": "LLM token 每分钟预留上限",
-    "type": "int",
-    "default": 150000,
-    "hint": "当前 CS2 查询链不调用 LLM,此值供未来 LLM 功能统一复用"
+    "hint": "1~600;滑动窗口硬限流,防止并发命令或 LLM 工具触发 429/IP 封禁"
   },
   "cs2_use_curl_cffi": {
-    "description": "使用 curl_cffi(Chrome TLS 指纹伪装)作为优先抓取通道",
+    "description": "使用 curl_cffi(TLS 指纹伪装)作为优先抓取通道",
     "type": "bool",
     "default": true,
-    "hint": "开启后优先用 curl_cffi 抓取 HLTV 页面、搜索与 logo,被 Cloudflare 拦截时自动回退 Playwright"
+    "hint": "开启后优先用 curl_cffi 复用会话凭据抓取 HLTV 页面、搜索与 logo;遇 Cloudflare 拦截时自动回退浏览器内核(Camoufox/Playwright)"
   },
   "cs2_proxy_url": {
-    "description": "代理地址(curl_cffi 通道使用)",
+    "description": "出站代理地址(curl_cffi 与浏览器抓取通道共用)",
     "type": "string",
     "default": "",
-    "hint": "示例:http://127.0.0.1:7890;留空时自动沿用 HTTP_PROXY/HTTPS_PROXY"
+    "hint": "支持 http/https/socks4/socks5/socks5h,如 http://127.0.0.1:7890;留空沿用 HTTP_PROXY/HTTPS_PROXY"
   },
   "cs2_headful": {
-    "description": "浏览器有头模式(调试用)",
+    "description": "抓取浏览器有头模式",
     "type": "bool",
     "default": false,
-    "hint": "HLTV /events 反爬较严时建议开启;Linux 无 DISPLAY 会自动启动 Xvfb,需安装 xvfb"
+    "hint": "HLTV 反爬较严时可开启;Linux 无 DISPLAY 会自动启动私有 Xvfb(需安装系统包 xvfb)"
   },
   "cs2_browser_backend": {
     "description": "备用浏览器抓取内核",
     "type": "string",
     "default": "camoufox",
-    "options": ["camoufox", "nodriver", "playwright"],
-    "hint": "camoufox(抗检测 Firefox,首选) / nodriver(异步原生 CDP 直连) / playwright(标准 Chromium)"
+    "options": ["camoufox", "playwright"],
+    "hint": "camoufox(抗检测 Firefox,首选) / playwright(标准 Chromium)"
   },
   "cs2_turnstile_auto_solve": {
     "description": "Cloudflare Turnstile 自动求解",
     "type": "bool",
     "default": true,
-    "hint": "遇 Cloudflare 挑战自动识别并模拟真实人类轨迹点选复选框,无需人工 VNC 干预"
+    "hint": "遇 Cloudflare 挑战自动等待托管校验并模拟拟真贝塞尔轨迹点选复选框"
   },
   "cs2_turnstile_timeout": {
     "description": "Turnstile 自动求解超时(秒)",
     "type": "int",
     "default": 90,
-    "hint": "5~120 秒;托管挑战通常需要数十秒自行校验,建议 60~120 秒,过短会误判失败"
+    "hint": "5~120 秒;托管挑战通常需要数十秒校验,建议 60~120 秒"
   },
   "cs2_camoufox_os": {
     "description": "Camoufox 操作系统伪装指纹",
@@ -92,22 +86,28 @@
     "hint": "伪装的操作系统特征,默认 windows"
   },
   "cs2_browser_recycle_uses": {
-    "description": "浏览器栈最大使用次数(0=不按次数回收)",
+    "description": "抓取浏览器栈最大使用次数(0=不按次数回收)",
     "type": "int",
     "default": 1,
-    "hint": "达到后自动关闭并重建浏览器以彻底释放内存;在 Camoufox 内核或 2C2G 环境下强制建议设为 1(单次即时回收)"
+    "hint": "达到后自动关闭并重建浏览器以彻底释放内存;在 Camoufox 内核或 2C2G 主机建议设为 1(单次即时回收)"
   },
   "cs2_browser_recycle_hours": {
-    "description": "Playwright 浏览器栈最长存活小时数(0=不按时间回收)",
+    "description": "抓取浏览器栈最长存活小时数(0=不按时间回收)",
     "type": "float",
-    "default": 4.0,
-    "hint": "达到后在下一次浏览器操作结束时自动重建;0~168 小时"
+    "default": 1.0,
+    "hint": "达到后在下一次抓取操作结束时自动重建;0~168 小时,默认 1.0"
   },
   "cs2_browser_idle_timeout": {
-    "description": "浏览器空闲自动释放超时(秒, 0=禁用)",
+    "description": "抓取浏览器空闲自动释放超时(秒, 0=禁用)",
     "type": "int",
     "default": 300,
-    "hint": "最后一次抓取或卡片渲染后若无新操作,超时后主动销毁浏览器栈以实现平时 0 MB 常驻;建议 120~300 秒"
+    "hint": "最后一次抓取后若无新任务,超时后主动销毁抓取浏览器栈以归还内存(平时 0 MB 常驻);建议 120~300 秒"
+  },
+  "cs2_render_idle_timeout": {
+    "description": "卡片渲染浏览器空闲自动释放超时(秒, 0=禁用)",
+    "type": "int",
+    "default": 60,
+    "hint": "与抓取浏览器完全隔离;最后一次离线渲染卡片后超时自动释放渲染浏览器内存,默认 60 秒"
   },
   "cs2_nav_timeout": {
     "description": "页面导航超时(毫秒)",
@@ -125,13 +125,13 @@
     "description": "Cloudflare 挑战页宽限窗口(毫秒)",
     "type": "int",
     "default": 1500,
-    "hint": "0~30000;挑战页上等待 selector 的超时,超时立刻 reload"
+    "hint": "0~30000;挑战页上等待 selector 的宽限超时,超时后立刻重载"
   },
   "cs2_challenge_backoff_base_min": {
     "description": "Cloudflare 挑战退避起始分钟数",
     "type": "int",
     "default": 5,
-    "hint": "连续失败后按 5、10、20、40、60 分钟退避;live 优先级和手动验证不受限"
+    "hint": "连续失败后按 5、10、20、40、60 分钟指数退避低优先级请求;live 优先级不受低优先级退避阻断"
   },
   "cs2_challenge_backoff_max_min": {
     "description": "Cloudflare 挑战退避上限(分钟)",
@@ -143,7 +143,7 @@
     "description": "单次抓取占用导航档位的时间预算(秒)",
     "type": "float",
     "default": 60.0,
-    "hint": "5~600;超预算不再重试,防 HLTV 超时堵住队列"
+    "hint": "5~600;超预算不再重试,防止 HLTV 超时堵住队列"
   },
   "cs2_command_cooldown": {
     "description": "命令冷却时间(秒)",
@@ -226,6 +226,18 @@
     "type": "int",
     "default": 60,
     "hint": ">=1 分钟"
+  },
+  "cs2_morning_report_enabled": {
+    "description": "启用每日 CS2 晨报自动推送",
+    "type": "bool",
+    "default": true,
+    "hint": "每天按设定时间汇总昨日赛果与今日重点赛程并推送到订阅群"
+  },
+  "cs2_morning_report_time": {
+    "description": "每日晨报推送时间(北京时间 HH:MM)",
+    "type": "string",
+    "default": "08:30",
+    "hint": "严格 24 小时制 HH:MM 格式(00:00~23:59),默认 08:30"
   },
   "cs2_news_enabled": {
     "description": "启用 HLTV RSS 资讯自动推送",
@@ -372,24 +384,6 @@
     "default": 20,
     "hint": "1~200"
   },
-  "cs2_sub_start_window_min": {
-    "description": "开赛前预解析阵容的窗口(分钟)",
-    "type": "int",
-    "default": 30,
-    "hint": "0~720;0=只在真开赛后解析"
-  },
-  "cs2_sub_lineup_resolve_cap": {
-    "description": "每扫描周期最多真抓多少场比赛页(封顶 ban 风险)",
-    "type": "int",
-    "default": 2,
-    "hint": "0~20"
-  },
-  "cs2_sub_player_team_refresh_hours": {
-    "description": "选手所属队复查间隔(小时)",
-    "type": "float",
-    "default": 24.0,
-    "hint": "1~720 小时"
-  },
   "cs2_sub_start_skip_if_maps_done": {
     "description": "错过开赛的地图数阈值(超过则不补发开赛卡)",
     "type": "int",
@@ -526,13 +520,13 @@
     "description": "强制纳入白名单的赛事 ID 列表",
     "type": "list",
     "default": [],
-    "hint": "JSON 字符串数组,如 [\"6862\"]"
+    "hint": "支持整数或字符串数组,如 [\"6862\"]"
   },
   "cs2_force_exclude_events": {
     "description": "强制排除的赛事 ID 列表",
     "type": "list",
     "default": [],
-    "hint": "JSON 字符串数组"
+    "hint": "支持整数或字符串数组"
   },
   "cs2_event_finale_enabled": {
     "description": "开启赛事收官卡自动推送",

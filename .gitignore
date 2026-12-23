@@ -2,13 +2,11 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+.pytest-tmp/
 .ruff_cache/
 uv.lock
 data/
 assets/fonts/local/
-
-# Test Suite & Fixtures
-tests/
 
 # Project Management & Internal Docs
 AGENTS.md

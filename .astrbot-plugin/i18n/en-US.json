@@ -1,7 +1,7 @@
 {
   "metadata": {
     "display_name": "CS2 Results",
-    "short_desc": "HLTV CS2 match reports, schedules, and RSS news",
-    "desc": "Push HLTV CS2 match cards, schedules, subscriptions, and translated RSS news."
+    "short_desc": "HLTV CS2 match reports, brackets, rankings, player comparisons, and RSS news",
+    "desc": "Push HLTV CS2 map-by-map reports, match start & event finale cards, Major stage recaps, daily digests, and translated RSS news. Supports brackets, VRS/HLTV rankings, team/player lookups, multi-player radar comparisons, alias-aware subscriptions, LLM tools, and decoupled local card rendering."
   }
 }

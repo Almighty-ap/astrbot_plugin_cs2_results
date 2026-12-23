@@ -1,7 +1,7 @@
 {
   "metadata": {
     "display_name": "CS2 战报推送",
-    "short_desc": "HLTV CS2 赛事战报、赛程与 RSS 资讯订阅",
-    "desc": "推送 HLTV CS2 顶级赛事逐图战报、赛程查询和 RSS 资讯，支持战队与选手订阅。"
+    "short_desc": "HLTV CS2 赛事战报、赛程排名、选手对比与 RSS 资讯订阅",
+    "desc": "推送 HLTV CS2 顶级赛事逐图战报、开赛与收官卡、Major 赛段赛况、每日早报及翻译后的 RSS 资讯；支持赛程对阵、VRS/HLTV 排名、战队与选手查询、多选手六维雷达对比、中文外号订阅与 LLM 工具查询，并提供独立本地卡片渲染。"
   }
 }
